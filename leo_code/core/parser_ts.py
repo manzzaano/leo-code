@@ -14,29 +14,35 @@ CallExpression cuyo callee es `identifier` (foo()) o `member_expression` (obj.fo
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 
 from leo_code.core.parser import Capsule
 
-_PARSERS: dict[str, object] = {}
+_LANGS: dict[str, object] = {}
+# Un Parser por hilo: el indexador parsea con un ThreadPoolExecutor y desde tree-sitter
+# 0.27 un Parser compartido lanza "RuntimeError: the parser is already in use" (0.26 lo
+# serializaba). El error caía en silencio al parser de regex: grafo TS/JS mal sin aviso.
+_LOCAL = threading.local()
 
 
 def _parser(grammar: str):
-    """Parser tree-sitter cacheado para 'typescript' | 'tsx' | 'javascript'."""
-    if grammar in _PARSERS:
-        return _PARSERS[grammar]
+    """Parser tree-sitter de este hilo para 'typescript' | 'tsx' | 'javascript'."""
+    parsers = _LOCAL.__dict__.setdefault("parsers", {})
+    if grammar in parsers:
+        return parsers[grammar]
     import tree_sitter as TS
-    if grammar == "javascript":
-        import tree_sitter_javascript as g
-        lang = TS.Language(g.language())
-    elif grammar == "tsx":
-        import tree_sitter_typescript as g
-        lang = TS.Language(g.language_tsx())
-    else:
-        import tree_sitter_typescript as g
-        lang = TS.Language(g.language_typescript())
-    p = TS.Parser(lang)
-    _PARSERS[grammar] = p
+    if grammar not in _LANGS:   # Language es inmutable: se comparte entre hilos
+        if grammar == "javascript":
+            import tree_sitter_javascript as g
+            _LANGS[grammar] = TS.Language(g.language())
+        elif grammar == "tsx":
+            import tree_sitter_typescript as g
+            _LANGS[grammar] = TS.Language(g.language_tsx())
+        else:
+            import tree_sitter_typescript as g
+            _LANGS[grammar] = TS.Language(g.language_typescript())
+    p = parsers[grammar] = TS.Parser(_LANGS[grammar])
     return p
 
 

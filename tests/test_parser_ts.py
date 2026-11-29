@@ -223,3 +223,32 @@ def test_three_same_name_same_line_ids_unique_and_first_keeps_id():
     assert len({c.id for c in caps}) == len(caps)
     first_get = next(c for c in caps if c.name == "x" and "a" in c.calls)
     assert first_get.id == "f.ts:2:x"           # el primero en el texto conserva el id
+
+
+def test_each_thread_gets_its_own_parser():
+    """tree-sitter 0.27 lanza "the parser is already in use" si dos hilos comparten un
+    Parser, y el indexador parsea con un ThreadPoolExecutor: cada hilo, el suyo."""
+    import threading
+    from leo_code.core.parser_ts import _parser
+    got = []
+    t = threading.Thread(target=lambda: got.append(_parser("typescript")))
+    t.start(); t.join()
+    assert got[0] is not _parser("typescript")
+    assert _parser("typescript") is _parser("typescript")   # en el mismo hilo, cacheado
+
+
+def test_concurrent_parsing_matches_serial_and_never_falls_back():
+    """Con un Parser compartido, 0.27 rompía ~93% de los parseos en paralelo y
+    parser.py caía en silencio a la regex (símbolos `ts`/`or` sacados de imports y
+    comentarios en microsoft/TypeScript)."""
+    from concurrent.futures import ThreadPoolExecutor
+    src = 'import { a } from "./x.ts";\n// a or b\n' + "".join(
+        f"export function f{i}(x: number): number {{ return a(x) + {i}; }}\n" for i in range(300))
+    def names(_):
+        return sorted((c.name, c.start_line, tuple(c.calls or ())) for c in
+                      extract_from_tree_sitter(src, "big.ts", "typescript"))
+    serial = names(0)
+    with ThreadPoolExecutor(8) as ex:
+        results = list(ex.map(names, range(32)))
+    assert all(r == serial for r in results)
+    assert not {"ts", "or"} & {n for n, _, _ in serial}
