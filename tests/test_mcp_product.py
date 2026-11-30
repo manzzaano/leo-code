@@ -281,6 +281,34 @@ def test_context_leads_with_code_and_matches_short_acronyms(fresh_engine, tmp_pa
     assert not body.lstrip().startswith(("[pdf_factory", "[cv_morpher.__header__"))
 
 
+def test_short_words_are_whole_words_not_pieces_of_longer_ones(fresh_engine, tmp_path):
+    # Medido en django: «settings» se troceaba en «set», «where»/«are» en «re» y «model» en
+    # «mod»; como sigla que señala un solo archivo, set_option.py, contains_re_named_group.py
+    # y test_mod.py entraban con prioridad máxima. «is» e «in» son palabras funcionales.
+    repo = tmp_path / "app"
+    _write(repo / "registry.py", "def register_model(model, settings):\n    return model\n")
+    for path, fn in (("set_option.py", "set_option"), ("contains_re_named_group.py", "named_group"),
+                     ("test_mod.py", "modulo"), ("is_active.py", "active_flag"),
+                     ("warning_in_include.py", "include_warning")):
+        _write(repo / path, f"def {fn}():\n    return 1\n")
+    out = mcp_server._get_context({"query": "where is the model registered in settings",
+                                   "repo_path": str(repo)})
+    assert "register_model" in out
+    for noise in ("set_option", "named_group", "modulo", "active_flag", "include_warning"):
+        assert noise not in out, noise
+
+
+def test_short_word_written_as_part_of_an_identifier_still_counts(fresh_engine, tmp_path):
+    repo = tmp_path / "app"
+    # «cv_tools»: «cv» es una parte entera del identificador (separada por «_»), no un trozo
+    _write(repo / "cv_morpher.py", "class Morpher:\n    def generate(self):\n        return 1\n")
+    _write(repo / "other.py", "def generate_report():\n    return 2\n")
+    out = mcp_server._get_context({"query": "how does cv_tools produce the report", "repo_path": str(repo)})
+    body = out.split("[sources")[0]
+    assert "Morpher" in body
+    assert "generate_report" not in body or body.index("Morpher") < body.index("generate_report")
+
+
 def test_index_cache_is_invalidated_when_the_parser_changes(fresh_engine, fullstack, monkeypatch):
     repo = str(fullstack)
     engine.ensure_structural(repo)

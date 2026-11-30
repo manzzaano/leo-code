@@ -483,7 +483,11 @@ _SHORT_MAX_FILES = 2   # una sigla que aparece en 3+ archivos no señala nada co
 _SHORT_STOP = {"the", "and", "for", "how", "why", "who", "are", "was", "its", "out", "our",
                "you", "all", "can", "but", "not", "has", "had", "did", "any", "may", "one",
                "del", "las", "los", "que", "por", "con", "una", "uno", "sus", "sin", "mas",
-               "muy", "hay", "ser", "est", "este", "esta", "como", "dos"}
+               "muy", "hay", "ser", "est", "este", "esta", "como", "dos",
+               "is", "in", "to", "of", "on", "at", "by", "an", "as", "be", "do", "if", "it",
+               "or", "so", "up", "we", "my", "me", "us", "no",
+               "es", "en", "el", "la", "lo", "de", "se", "su", "un", "al", "si", "ya", "mi",
+               "tu", "te", "le", "ni", "yo"}
 
 
 def discriminant_short_words(short_words: set[str], caps: dict) -> set[str]:
@@ -612,7 +616,11 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     # tailoring work?" no casaba con cv_morpher.py (medido en NEXUS: el contexto lo lideraba
     # pdf_factory, código muerto). Solo cuentan como PARTE completa de un nombre/stem, nunca
     # como subcadena, para no reintroducir ruido.
-    short_words = {w for w in re.findall(r"[a-z0-9]{2,3}", query.lower()) if w not in _SHORT_STOP}
+    # Palabra ENTERA de 2-3 letras (o parte entera de un identificador: «cv_tools» → «cv»):
+    # sin los bordes, «settings» daba «set», «where» «re» y «model» «mod» (medido en django:
+    # traían set_option.py, contains_re_named_group.py y test_mod.py con prioridad máxima).
+    short_words = {w for w in re.findall(r"(?<![a-z0-9])[a-z0-9]{2,3}(?![a-z0-9])", query.lower())
+                   if w not in _SHORT_STOP}
     # ...y solo si DISCRIMINAN: "cv" señala un archivo (cv_morpher.py), pero "run" o "tab"
     # aparecen en medio repo y, con la prioridad máxima de specific_match, arrastraban
     # archivos irrelevantes (medido en NEXUS: la pregunta del Mentor abría con alembic/env.py).
