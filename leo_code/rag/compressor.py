@@ -144,7 +144,8 @@ def compress(
         result = _build_nodes_from_config(top_capsules, all_capsules, config, task_type)
     else:
         # Default: code_query
-        result = _compress_query(top_capsules, budget_tokens)
+        result = _compress_query(top_capsules, budget_tokens,
+                                 extra_bodies=_EXTRA_BODIES if self_sufficient else 0)
 
     # Inyectar paths explícitos al inicio del contexto
     files = list(dict.fromkeys(c.file_path for c in top_capsules[:8] if c.file_path))
@@ -312,8 +313,23 @@ def _compress_code_gen(all_capsules: list[Capsule]) -> str:
 _NOT_LEAD = {"file_header", "module", "variable", "constant", "attribute", "image"}
 
 
-def _compress_query(top_capsules: list[Capsule], budget_tokens: int) -> str:
-    """Top-N adaptativo: primer resultado con cuerpo completo, el resto con firma+docstring."""
+# self_sufficient (MCP): además del líder, cuerpo para los 4 siguientes, capado a 1400 car. y
+# solo si cabe en el presupuesto. Medido en nl_retrieval_bench (30 preguntas): el símbolo
+# correcto salía entero en 9 → 15 respuestas y con cuerpo en 10 → 18; acierto@5 igual,
+# mediana 1266 → 1561 tokens (django +4 %). 1400 = tope del swap medido en M1 (con 600 el
+# agente volvía a leer el archivo); con 800 o 2000 los mismos 15 completos.
+_EXTRA_BODIES = 4
+_EXTRA_BODY_CHARS = 1400
+
+
+def _is_code_body(c: Capsule) -> bool:
+    return (bool(c.content) and c.type not in _NOT_LEAD
+            and not c.content.lstrip().startswith(("import ", "from ")))
+
+
+def _compress_query(top_capsules: list[Capsule], budget_tokens: int, extra_bodies: int = 0) -> str:
+    """Top-N adaptativo: primer resultado con cuerpo completo, `extra_bodies` más con
+    cuerpo capado si caben, y el resto con firma+docstring."""
     if not top_capsules:
         return ""
 
@@ -327,9 +343,7 @@ def _compress_query(top_capsules: list[Capsule], budget_tokens: int) -> str:
     # header de pdf_factory, código muerto, y la pregunta del Mentor con una línea de import).
     # Lista NEGRA a propósito: con una lista blanca de tipos, un `endpoint` (o `component`,
     # `async_function`…) no contaba como código y el líder se iba a otro símbolo.
-    lead = next((i for i, c in enumerate(top_capsules)
-                 if c.content and c.type not in _NOT_LEAD
-                 and not c.content.lstrip().startswith(("import ", "from "))), 0)
+    lead = next((i for i, c in enumerate(top_capsules) if _is_code_body(c)), 0)
     if lead:
         top_capsules = [top_capsules[lead]] + top_capsules[:lead] + top_capsules[lead + 1:]
 
@@ -367,6 +381,17 @@ def _compress_query(top_capsules: list[Capsule], budget_tokens: int) -> str:
         sig = (c.signature or "").lstrip()
         if i > 0 and (sig.startswith("from ") or sig.startswith("import ")):
             continue
+
+        if extra_bodies and c.type != "test" and _is_code_body(c):
+            body = c.content
+            if len(body) > _EXTRA_BODY_CHARS:
+                body = body[:_EXTRA_BODY_CHARS] + "\n# ... [truncated]"
+            body_text = f"[{c.name}|{c.type}] {c.file_path}\n```\n{body}\n```"
+            if total_chars + len(body_text) <= char_budget:
+                parts.append(body_text)
+                total_chars += len(body_text)
+                extra_bodies -= 1
+                continue
 
         # Resto: firma + docstring + relaciones. Omitir file_path cuando coincide
         # con el archivo líder (ya está en el header ARCHIVOS) → menos ruido; los
