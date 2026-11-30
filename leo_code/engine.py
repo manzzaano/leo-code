@@ -525,6 +525,16 @@ def _demoted(c, query_parts: set[str]) -> int:
     return int(is_test and "test" not in query_parts)
 
 
+def _written_identifier(bare: str, query: str) -> bool:
+    """La pregunta contiene `bare` escrito como identificador: entre comillas invertidas, o
+    tal cual con forma de código (`_` interno o camelCase: `BM25Index`, `HTTPServer`; no `HTTP` ni `Command`), no como
+    palabra corriente."""
+    if f"`{bare}`" in query:
+        return True
+    looks_code = "_" in bare.strip("_") or re.search(r"[a-z0-9][A-Z]|[A-Z]{2}[a-z]", bare)
+    return bool(looks_code and re.search(rf"(?<!\w){re.escape(bare)}(?!\w)", query))
+
+
 def _get_bm25(repo: str, caps: dict) -> object:
     # Clave = generación del índice estructural: tras un resync (el agente editó código)
     # BM25 se reconstruye; antes se quedaba con los símbolos del arranque.
@@ -649,7 +659,10 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     named = [c for c in loose_match
              if c.name.split(".")[-1].lower() in query_words and not _demoted(c, query_parts)]
     # el corte a 5 de abajo: `CanActivate` (interface) no debe perder frente a N `canActivate`
-    named.sort(key=lambda c: c.name.split(".")[-1] not in query)
+    # y el identificador escrito tal cual va antes de sus partes: «delete_file» se expande a
+    # «delete», y los N `delete` de django lo echaban del corte (medido: 19/40 → 40/40)
+    named.sort(key=lambda c: (not _written_identifier(c.name.split(".")[-1], query),
+                              c.name.split(".")[-1] not in query))
     loose_match.sort(key=lambda c: (_demoted(c, query_parts),
                                     -len(query_parts & set(code_tokens(f"{c.name} {Path(c.file_path).stem}")))))
     specific_match.sort(
@@ -669,8 +682,14 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
             -sum(1 for w in query_words if w in c.name.lower()),
         ),
     )
-    # specific_match first → guarantees target file content leads the context
-    exact = specific_match[:20] + named[:5]   # named sale de loose_match: nunca está en specific_match
+    # specific_match first → guarantees target file content leads the context, salvo un
+    # identificador escrito tal cual (`compute_context`, `BM25Index`): con «scorer» o «bm25»
+    # en la misma pregunta, 20 cápsulas de esos archivos lo dejaban el 15.º y sin cuerpo
+    # (medido: lideraba en 0/40 consultas así en leo-code y 1/40 en django). Una palabra
+    # corriente que también es nombre («save», «run») no salta: es la pregunta, no el símbolo.
+    named = named[:5]   # named sale de loose_match: nunca está en specific_match
+    written = [c for c in named if _written_identifier(c.name.split(".")[-1], query)]
+    exact = written + specific_match[:20] + [c for c in named if c not in written]
     exact_ids = {c.id for c in exact}
     loose_match = [c for c in loose_match if c.id not in exact_ids][:15]
 
