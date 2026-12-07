@@ -666,6 +666,9 @@ class _PyScope:
             ks = self._form_keys(c, m, local, top, binds, here)
             if not ks:
                 return None
+            # varios imports de C: si una clase no tiene `name` a la vista, la otra no decide
+            if type(local.get(m or c)) is tuple and any(self._explicit([k], name) is None for k in ks):
+                return None
             keys += ks
         return self._explicit(keys, name) if keys else []
 

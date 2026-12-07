@@ -303,3 +303,15 @@ def test_typed_receiver_with_a_class_in_one_branch_and_a_factory_in_the_other():
     for main in (_both_orders("from util import C", "from other import C", "c = C()\n        c.run()")
                  + _both_orders("import util as m", "import other as m", "c = m.C()\n        c.run()")):
         assert _files_of(_graph({**files, "p/main.py": main}), "run") == {"p/util.py", "p/impl.py"}
+
+
+def test_typed_receiver_when_one_class_has_no_visible_method():
+    # `other.C.run` existe pero no como def: decidir solo con `util.C` perdía a `impl.run`
+    files = {"p/util.py": "class C:\n    def run(self):\n        pass\n",
+             "p/impl.py": "def run():\n    pass\n",
+             "p/other.py": "from impl import run as _r\nclass C:\n    run = _r\n"}
+    for main in _both_orders("from util import C", "from other import C", "c = C()\n        c.run()"):
+        g = _graph({**files, "p/main.py": main})
+        assert {"p/util.py", "p/impl.py"} <= _files_of(g, "run")
+        impl = next(d for d in g._resolve("run") if d.file_path == "p/impl.py")
+        assert "main" in [c.name for c in g.callers_of_def(impl)]
