@@ -552,6 +552,77 @@ def _get_bm25(repo: str, caps: dict) -> object:
     return _bm25_stores[repo][1]
 
 
+def _query_terms(query: str, caps: dict) -> tuple[set[str], set[str], set[str]]:
+    """(palabras ≥4, partes de código, siglas discriminantes) de la pregunta."""
+    from leo_code.rag.bm25 import _STOP, code_tokens
+    # Sin palabras de pregunta: "where" casaba con GraphQuery.where y "does"/"what" con todo.
+    query_words = set(re.findall(r"\w{4,}", query.lower())) - _STOP
+    query_parts = set(code_tokens(query))
+    # Siglas y palabras cortas ("CV", "db", "ws"): el corte en 4 las tiraba y "How does CV
+    # tailoring work?" no casaba con cv_morpher.py (medido en NEXUS: el contexto lo lideraba
+    # pdf_factory, código muerto). Solo cuentan como PARTE completa de un nombre/stem, nunca
+    # como subcadena, para no reintroducir ruido.
+    # Palabra ENTERA de 2-3 letras (o parte entera de un identificador: «cv_tools» → «cv»):
+    # sin los bordes, «settings» daba «set», «where» «re» y «model» «mod» (medido en django:
+    # traían set_option.py, contains_re_named_group.py y test_mod.py con prioridad máxima).
+    short_words = {w for w in re.findall(r"(?<![a-z0-9])[a-z0-9]{2,3}(?![a-z0-9])", query.lower())
+                   if w not in _SHORT_STOP}
+    # ...y solo si DISCRIMINAN: "cv" señala un archivo (cv_morpher.py), pero "run" o "tab"
+    # aparecen en medio repo y, con la prioridad máxima de specific_match, arrastraban
+    # archivos irrelevantes (medido en NEXUS: la pregunta del Mentor abría con alembic/env.py).
+    short_words = discriminant_short_words(short_words, caps)
+    # Expandir: "retrieve_subgraph" → {"retrieve_subgraph", "retrieve", "subgraph"}
+    query_words = query_words | {
+        part for w in query_words for part in w.split("_") if len(part) >= 4
+    }
+    return query_words, query_parts, short_words
+
+
+# El lookbehind hace que solo se empiece al principio de la palabra: sin él era cuadrático
+# (una palabra de 100k caracteres pegada en la pregunta tardaba 158 s).
+_PATH_TOKEN = re.compile(r"(?<![\w.\-:~])(?:[\w.\-:~]*(?:[/\\][\w.\-]+)+[/\\]?|[\w.\-]+[/\\])")
+
+
+def written_paths(query: str, files: set[str], repo: str = "") -> tuple[set[str], set[str], str]:
+    """Rutas escritas en la pregunta resueltas contra `files` (rutas relativas, minúsculas, «/»).
+
+    Devuelve (archivos, directorios, pregunta sin las rutas resueltas). Una ruta casa entera o
+    como sufijo por componentes («migrations/base.py» → tests/migrations/base.py), con o sin
+    extensión, con «\\» o absoluta bajo `repo`; si alguna casa entera, solo esa. Lo que no
+    resuelve («and/or», un archivo que no existe) se queda en la pregunta, como antes.
+    """
+    root = os.path.abspath(repo).lower().replace("\\", "/").rstrip("/") + "/" if repo else None
+    found: set[str] = set()
+    dirs: set[str] = set()
+    all_dirs: set[str] | None = None
+    rest = query
+    for m in _PATH_TOKEN.finditer(query):
+        tok = m.group(0)
+        t = tok.replace("\\", "/").lower().rstrip(".:")
+        if root and t.startswith(root):
+            t = t[len(root):]
+        while t.startswith("./"):
+            t = t[2:]
+        t = t.strip("/")
+        if not t:
+            continue
+        hit = {f for f in files if t in (f, f.rsplit(".", 1)[0])}
+        hit = hit or {f for f in files
+                      if f.endswith("/" + t) or f.rsplit(".", 1)[0].endswith("/" + t)}
+        if hit:
+            found |= hit
+        else:
+            if all_dirs is None:
+                all_dirs = {"/".join(f.split("/")[:i]) for f in files
+                            for i in range(1, f.count("/") + 1)}
+            dhit = {t} & all_dirs or {d for d in all_dirs if d.endswith("/" + t)}
+            if not dhit:
+                continue
+            dirs |= dhit
+        rest = rest.replace(tok, " ")
+    return found, dirs, rest
+
+
 def compute_context(repo: str, query: str, task_type_in: str = "auto",
                     budget_tokens_in: int = 0, self_sufficient: bool = False) -> dict:
     """Retrieval híbrido (exact + Qdrant + BM25 + scorer → RRF) + compress.
@@ -608,38 +679,23 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
         return {"context": context, "tokens": len(context) // 2, "task_type": task_type, "capsules_total": len(caps)}
 
     # Hybrid: exact match (one rep per file for path, name match) + semantic
-    from leo_code.rag.bm25 import _STOP, code_tokens
-    # Sin palabras de pregunta: "where" casaba con GraphQuery.where y "does"/"what" con todo.
-    query_words = set(re.findall(r"\w{4,}", query.lower())) - _STOP
-    query_parts = set(code_tokens(query))
-    # Siglas y palabras cortas ("CV", "db", "ws"): el corte en 4 las tiraba y "How does CV
-    # tailoring work?" no casaba con cv_morpher.py (medido en NEXUS: el contexto lo lideraba
-    # pdf_factory, código muerto). Solo cuentan como PARTE completa de un nombre/stem, nunca
-    # como subcadena, para no reintroducir ruido.
-    # Palabra ENTERA de 2-3 letras (o parte entera de un identificador: «cv_tools» → «cv»):
-    # sin los bordes, «settings» daba «set», «where» «re» y «model» «mod» (medido en django:
-    # traían set_option.py, contains_re_named_group.py y test_mod.py con prioridad máxima).
-    short_words = {w for w in re.findall(r"(?<![a-z0-9])[a-z0-9]{2,3}(?![a-z0-9])", query.lower())
-                   if w not in _SHORT_STOP}
-    # ...y solo si DISCRIMINAN: "cv" señala un archivo (cv_morpher.py), pero "run" o "tab"
-    # aparecen en medio repo y, con la prioridad máxima de specific_match, arrastraban
-    # archivos irrelevantes (medido en NEXUS: la pregunta del Mentor abría con alembic/env.py).
-    short_words = discriminant_short_words(short_words, caps)
-    # Expandir: "retrieve_subgraph" → {"retrieve_subgraph", "retrieve", "subgraph"}
-    query_words = query_words | {
-        part for w in query_words for part in w.split("_") if len(part) >= 4
-    }
+    from leo_code.rag.bm25 import code_tokens
+    # Rutas escritas («tests/migrations/base.py», «leo_code\rag\», absolutas): se resuelven
+    # contra el repo y sus palabras dejan de casar stems sueltos. Sin esto, en django «tests»
+    # traía cientos de tests.py y la ruta pedida lideraba en 13 de 30 consultas (dir: 0 de 20).
+    path_files, path_dirs, query_rest = written_paths(query, set(rel.values()), repo)
+    query_words, query_parts, short_words = _query_terms(query, caps)
+    rest_words, _, rest_short = (_query_terms(query_rest, caps) if query_rest != query
+                                 else (query_words, query_parts, short_words))
 
-    # Detectar prefijos de directorio en la query: "query/", "src/", etc.
-    dir_prefixes: set[str] = set()
-    for match in re.findall(r"\b([\w_-]+)/", query):
-        dir_prefixes.add(match.lower())
+    # Directorios nombrados: ruta relativa al repo (con la absoluta, «users/» casaba con todo)
+    dir_prefixes = path_dirs
+
+    def _in_dir(k) -> bool:
+        return any(rel[k].startswith(d + "/") for d in path_dirs)
 
     def _dir_priority(c):
-        if not dir_prefixes:
-            return 0
-        fp = (c.file_path or "").lower().replace("\\", "/")
-        return 1 if any(f"/{d}/" in fp for d in dir_prefixes) else 0
+        return 1 if path_dirs and _in_dir(c.id) else 0
 
     # Detect files named explicitly in query (e.g. "pipeline.py" → all capsules from that file)
     specific_file_paths: set[str] = set()
@@ -648,8 +704,9 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
         if stem.startswith("__"):
             continue  # "init" no nombra los __init__.py (sin esto, la query de `leo-mcp init` traía 5)
         parts = set(re.split(r"[_\-.]", stem))
-        if any(w == stem or w == stem.replace("_", "") for w in query_words) or (short_words & parts):
+        if any(w == stem or w == stem.replace("_", "") for w in rest_words) or (rest_short & parts):
             specific_file_paths.add(c.file_path)
+    specific_file_paths |= {c.file_path for k, c in caps.items() if rel[k] in path_files}
 
     specific_match: list = []  # ALL capsules from explicitly-named files (highest priority)
     loose_match: list = []     # ruta o nombre que casa con alguna palabra: candidatos, no líderes
@@ -664,8 +721,10 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     # ruta (en guard_hook.py, el `from __future__ import annotations`) y cualquier nombre
     # con la palabra dentro ("calls" → include_calls). Ahora solo lidera el símbolo nombrado
     # tal cual; el resto entra en la fusión ordenado por palabras compartidas con la query.
+    # Las palabras de una ruta resuelta no nombran símbolos («tests/defer_regress/» abría
+    # con QuerySet.defer en django).
     named = [c for c in loose_match
-             if c.name.split(".")[-1].lower() in query_words and not _demoted(c, query_parts)]
+             if c.name.split(".")[-1].lower() in rest_words and not _demoted(c, query_parts)]
     # el corte a 5 de abajo: `CanActivate` (interface) no debe perder frente a N `canActivate`
     # y el identificador escrito tal cual va antes de sus partes: «delete_file» se expande a
     # «delete», y los N `delete` de django lo echaban del corte (medido: 19/40 → 40/40)
@@ -700,6 +759,14 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     exact = written + specific_match[:20] + [c for c in named if c not in written]
     exact_ids = {c.id for c in exact}
     loose_match = [c for c in loose_match if c.id not in exact_ids][:15]
+    # Directorio nombrado: sus símbolos entran como canal propio (los que comparten palabras con
+    # la pregunta primero; sin cuerpo al final) y abren el resto del contexto, tras lo exacto.
+    dir_match: list = []
+    if path_dirs:
+        dir_match = [c for k, c in caps.items() if _in_dir(k) and c.id not in exact_ids]
+        dir_match.sort(key=lambda c: (c.type in _NO_BODY, -len(query_parts & set(
+            code_tokens(f"{c.name} {Path(c.file_path).stem}")))))
+        dir_match = dir_match[:30]
 
     # Fast start: cargar el encoder cuesta ~9s por proceso. Con el encoder frío,
     # esta query sirve solo con las patas estructurales (exact + BM25 + scorer,
@@ -730,6 +797,7 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
         pool_ids = list(dict.fromkeys(
             [c.id for c in exact]
             + [c.id for c in loose_match]
+            + [c.id for c in dir_match]
             + [c.id for c in semantic]
             + [bm.capsule_id for bm in bm25_results if bm.capsule_id in caps]
         ))
@@ -746,6 +814,8 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
         fused_scores[c.id] = fused_scores.get(c.id, 0) + 1 / (60 + rank + 1)
     for rank, c in enumerate(loose_match):
         fused_scores[c.id] = fused_scores.get(c.id, 0) + 1 / (60 + rank + 1)
+    for rank, c in enumerate(dir_match):
+        fused_scores[c.id] = fused_scores.get(c.id, 0) + 1 / (60 + rank + 1)
     for rank, c in enumerate(semantic):
         fused_scores[c.id] = fused_scores.get(c.id, 0) + 1 / (60 + rank + 1)
     for rank, bm in enumerate(bm25_results):
@@ -758,6 +828,9 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     fused_ids = sorted(fused_scores, key=fused_scores.get, reverse=True)
     top_caps = [caps[rid] for rid in fused_ids if rid in caps and rid not in exact_ids]
     top_caps.sort(key=lambda c: _demoted(c, query_parts))  # estable: conserva el orden RRF
+    if path_dirs:
+        dir_ids = {c.id for c in dir_match}
+        top_caps.sort(key=lambda c: c.id not in dir_ids)
     top_caps = exact + top_caps
     top_caps = top_caps[:cap]
 
