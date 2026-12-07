@@ -268,3 +268,38 @@ def test_unknown_origin_in_one_branch_falls_back_to_name():
 def test_same_import_repeated_stays_precise():
     g = _graph({**TWO_RUNS, "p/main.py": _branches("from util import run", "from util import run", "run()")})
     assert _callees(g, "main") == {"p/util.py:run"}
+
+
+# Casos de la revisión adversarial: con varios orígenes, cada uno se resuelve como si fuera
+# el único y se suman; si uno no se sabe, además se une por nombre. Nunca menos que antes.
+def _both_orders(a: str, b: str, call: str) -> list[str]:
+    return [_branches(a, b, call), _branches(b, a, call)]
+
+
+def _files_of(g: GraphQuery, name: str) -> set[str]:
+    return {c.split(":")[0] for c in _callees(g, "main") if c.split(":")[1].split(".")[-1] == name}
+
+
+def test_module_alias_where_one_module_only_reexports_by_star():
+    for main in _both_orders("import util as u", "import other as u", "u.run()"):
+        g = _graph({"p/util.py": "def run():\n    pass\n", "p/impl.py": "def run():\n    pass\n",
+                    "p/other.py": "from impl import *\n", "p/main.py": main})
+        assert _files_of(g, "run") == {"p/util.py", "p/impl.py"}
+
+
+def test_alias_with_one_undecidable_origin_keeps_the_known_one():
+    for main in _both_orders("from other import two as go", "from util import one as go", "go()"):
+        g = _graph({"p/util.py": "def one():\n    pass\n", "p/other.py": "def _f():\n    pass\ntwo = _f\n",
+                    "p/main.py": main})
+        assert "p/util.py:one" in _callees(g, "main")
+        one = next(d for d in g._resolve("one") if d.file_path == "p/util.py")
+        assert [c.name for c in g.callers_of_def(one)] == ["main"]     # who_calls / impact
+
+
+def test_typed_receiver_with_a_class_in_one_branch_and_a_factory_in_the_other():
+    files = {"p/util.py": "class C:\n    def run(self):\n        pass\n",
+             "p/impl.py": "class D:\n    def run(self):\n        pass\n",
+             "p/other.py": "from impl import D\ndef C():\n    return D()\n"}
+    for main in (_both_orders("from util import C", "from other import C", "c = C()\n        c.run()")
+                 + _both_orders("import util as m", "import other as m", "c = m.C()\n        c.run()")):
+        assert _files_of(_graph({**files, "p/main.py": main}), "run") == {"p/util.py", "p/impl.py"}

@@ -367,20 +367,16 @@ class _PyScope:
                 external |= r == []
         return out or ([] if external else None)
 
-    def _bind_targets(self, b: list | tuple, here: str, depth: int = 0) -> list | None:
+    def _bind_targets(self, b: list, here: str, depth: int = 0) -> list | None:
         """Defs a las que apunta llamar un nombre importado."""
-        if type(b) is tuple:                # varios imports del nombre (ver `_by_name`)
-            return _union([self._bind_targets(x, here, depth) for x in b])
         _, mod, attr, level = b
         if not attr:
             return None                     # `import x` y luego `x()`: no es una def
         files = self._mod_files(mod, level, here)
         return files if not files else self._in_module(files, attr, depth)
 
-    def _bind_module(self, b: list | tuple, here: str) -> list | None:
+    def _bind_module(self, b: list, here: str) -> list | None:
         """Archivos del módulo al que apunta un nombre importado (`import a as X`, `from a import b`)."""
-        if type(b) is tuple:
-            return _union([self._bind_module(x, here) for x in b])
         _, mod, attr, level = b
         return self._mod_files(".".join(x for x in (mod, attr) if x), level, here)
 
@@ -630,7 +626,15 @@ class _PyScope:
                 (by_name if loose is None else loose).append(name)   # obj.foo(), a.b.foo(): por nombre
                 continue
             if (recv or name) in local:       # import dentro de la función: tapa al del archivo
-                t = self._bound(local[recv or name], name, recv, here)
+                b = local[recv or name]
+                for x in b if type(b) is tuple else (b,):
+                    t = self._bound(x, name, recv, here)
+                    if t is None:
+                        by_name.append(name)
+                    else:
+                        for d in t:
+                            resolved[d.id] = d
+                continue
             else:
                 # mismo archivo + receptor + nombre → mismo destino. Clave str: el GC no la rastrea
                 key = f"{recv}.{name}" if recv else name
@@ -692,6 +696,9 @@ class _PyScope:
     def _form_keys(self, c: str, m: str, local, top, binds, here: str) -> list:
         """Clases del repo a las que apunta el nombre `C` / `m.C` desde este archivo."""
         b = local.get(m or c) or binds.get(m or c)
+        if type(b) is tuple:
+            each = [self._form_keys(c, m, {m or c: x}, top, binds, here) for x in b]
+            return list(dict.fromkeys(k for ks in each for k in ks)) if all(each) else []
         if m:
             defs = self._bound(b, c, m, here) if b else None
         else:
@@ -727,17 +734,6 @@ def _by_name(binds: list) -> dict:
         if prev != b:
             many = prev if type(prev) is tuple else (prev,)
             out[b[0]] = many if b in many else many + (b,)
-    return out
-
-
-def _union(results: list) -> list | None:
-    """Suma de destinos de varios enlaces. Si alguno no se sabe (None), no se sabe: el grafo
-    une por nombre y no pierde aristas."""
-    if None in results:
-        return None
-    out = []
-    for r in results:
-        out += [x for x in r if x not in out]
     return out
 
 
@@ -1072,8 +1068,11 @@ class GraphQuery:
         return out
 
     def _goes_to(self, caller, form, d) -> bool:
-        t = self._scope.targets(caller, *form)
-        return t is not None and any(x.id == d.id for x in t)
+        """¿La resolución llega a `d`? Mira los destinos aunque además quede algo por nombre
+        (un origen sabido y otro no): con un alias, por nombre nunca se llegaría a `d`."""
+        resolved = {}
+        self._scope.resolve(caller, [form], [], resolved)
+        return d.id in resolved
 
     def callees(self, name: str, limit: int = 50) -> Proof:
         targets = self._resolve(name)
