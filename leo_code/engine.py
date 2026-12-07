@@ -236,7 +236,7 @@ def _warn_if_huge(repo: str, n: int) -> None:
 # Sube cuando cambia lo que el parser extrae (nuevas cápsulas, nuevas aristas): el índice
 # en disco se re-parsea solo por mtime, así que sin esto una caché vieja seguiría sirviendo
 # símbolos del parser anterior para siempre (p.ej. sin arrow functions ni atributos de clase).
-_INDEX_FORMAT = 11
+_INDEX_FORMAT = 16   # 16: métodos bajo `if TYPE_CHECKING` marcados (15: TS export decorado, ASI, ids)
 
 
 def repo_index_path(repo: str) -> Path:
@@ -342,12 +342,17 @@ def ensure_structural(repo: str) -> dict | None:
         last = _structural_at.get(repo)
         idx = _get_indexer()
         watching = idx.watch(repo) if _WATCH else False
+        paths = None   # rutas que vio el watcher; None = walk completo
         if last is not None:
             elapsed = time.monotonic() - last
             if elapsed < _RESYNC_S:
                 return None
-            if watching and elapsed < _MAX_STALE_S and not idx.take_dirty(repo):
-                return None
+            if watching:
+                dirty, seen = idx.take_changes(repo)
+                if elapsed < _MAX_STALE_S:
+                    if not dirty:
+                        return None
+                    paths = seen
         path = repo_index_path(repo)
         t0 = time.perf_counter()
         action = "sync"
@@ -363,8 +368,11 @@ def ensure_structural(repo: str) -> dict | None:
         # Se toma ANTES de parsear: un archivo tocado durante el parseo entra al próximo.
         now = time.time()
         since = _synced_at.get(repo)
-        if path.exists():
-            s = idx.sync(repo, since_mtime=since if since is not None else path.stat().st_mtime)
+        # Ya en memoria (last) → sync aunque el índice aún no esté en disco: la escritura
+        # va diferida y, si se miraba solo el disco, cada edición reconstruía el repo entero.
+        if last is not None or path.exists():
+            s = idx.sync(repo, since_mtime=since if since is not None else path.stat().st_mtime,
+                         paths=paths)
             changed = bool(s["reparsed_capsules"] or s["removed"])
         else:
             idx.build(repo)
@@ -475,7 +483,11 @@ _SHORT_MAX_FILES = 2   # una sigla que aparece en 3+ archivos no señala nada co
 _SHORT_STOP = {"the", "and", "for", "how", "why", "who", "are", "was", "its", "out", "our",
                "you", "all", "can", "but", "not", "has", "had", "did", "any", "may", "one",
                "del", "las", "los", "que", "por", "con", "una", "uno", "sus", "sin", "mas",
-               "muy", "hay", "ser", "est", "este", "esta", "como", "dos"}
+               "muy", "hay", "ser", "est", "este", "esta", "como", "dos",
+               "is", "in", "to", "of", "on", "at", "by", "an", "as", "be", "do", "if", "it",
+               "or", "so", "up", "we", "my", "me", "us", "no",
+               "es", "en", "el", "la", "lo", "de", "se", "su", "un", "al", "si", "ya", "mi",
+               "tu", "te", "le", "ni", "yo"}
 
 
 def discriminant_short_words(short_words: set[str], caps: dict) -> set[str]:
@@ -515,6 +527,16 @@ def _demoted(c, query_parts: set[str]) -> int:
         return 1
     is_test = c.type == "test" or "tests" in Path(c.file_path or "").parts
     return int(is_test and "test" not in query_parts)
+
+
+def _written_identifier(bare: str, query: str) -> bool:
+    """La pregunta contiene `bare` escrito como identificador: entre comillas invertidas, o
+    tal cual con forma de código (`_` interno o camelCase: `BM25Index`, `HTTPServer`; no `HTTP` ni `Command`), no como
+    palabra corriente."""
+    if f"`{bare}`" in query:
+        return True
+    looks_code = "_" in bare.strip("_") or re.search(r"[a-z0-9][A-Z]|[A-Z]{2}[a-z]", bare)
+    return bool(looks_code and re.search(rf"(?<!\w){re.escape(bare)}(?!\w)", query))
 
 
 def _get_bm25(repo: str, caps: dict) -> object:
@@ -594,7 +616,11 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     # tailoring work?" no casaba con cv_morpher.py (medido en NEXUS: el contexto lo lideraba
     # pdf_factory, código muerto). Solo cuentan como PARTE completa de un nombre/stem, nunca
     # como subcadena, para no reintroducir ruido.
-    short_words = {w for w in re.findall(r"[a-z0-9]{2,3}", query.lower()) if w not in _SHORT_STOP}
+    # Palabra ENTERA de 2-3 letras (o parte entera de un identificador: «cv_tools» → «cv»):
+    # sin los bordes, «settings» daba «set», «where» «re» y «model» «mod» (medido en django:
+    # traían set_option.py, contains_re_named_group.py y test_mod.py con prioridad máxima).
+    short_words = {w for w in re.findall(r"(?<![a-z0-9])[a-z0-9]{2,3}(?![a-z0-9])", query.lower())
+                   if w not in _SHORT_STOP}
     # ...y solo si DISCRIMINAN: "cv" señala un archivo (cv_morpher.py), pero "run" o "tab"
     # aparecen en medio repo y, con la prioridad máxima de specific_match, arrastraban
     # archivos irrelevantes (medido en NEXUS: la pregunta del Mentor abría con alembic/env.py).
@@ -641,7 +667,10 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     named = [c for c in loose_match
              if c.name.split(".")[-1].lower() in query_words and not _demoted(c, query_parts)]
     # el corte a 5 de abajo: `CanActivate` (interface) no debe perder frente a N `canActivate`
-    named.sort(key=lambda c: c.name.split(".")[-1] not in query)
+    # y el identificador escrito tal cual va antes de sus partes: «delete_file» se expande a
+    # «delete», y los N `delete` de django lo echaban del corte (medido: 19/40 → 40/40)
+    named.sort(key=lambda c: (not _written_identifier(c.name.split(".")[-1], query),
+                              c.name.split(".")[-1] not in query))
     loose_match.sort(key=lambda c: (_demoted(c, query_parts),
                                     -len(query_parts & set(code_tokens(f"{c.name} {Path(c.file_path).stem}")))))
     specific_match.sort(
@@ -661,8 +690,14 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
             -sum(1 for w in query_words if w in c.name.lower()),
         ),
     )
-    # specific_match first → guarantees target file content leads the context
-    exact = specific_match[:20] + named[:5]   # named sale de loose_match: nunca está en specific_match
+    # specific_match first → guarantees target file content leads the context, salvo un
+    # identificador escrito tal cual (`compute_context`, `BM25Index`): con «scorer» o «bm25»
+    # en la misma pregunta, 20 cápsulas de esos archivos lo dejaban el 15.º y sin cuerpo
+    # (medido: lideraba en 0/40 consultas así en leo-code y 1/40 en django). Una palabra
+    # corriente que también es nombre («save», «run») no salta: es la pregunta, no el símbolo.
+    named = named[:5]   # named sale de loose_match: nunca está en specific_match
+    written = [c for c in named if _written_identifier(c.name.split(".")[-1], query)]
+    exact = written + specific_match[:20] + [c for c in named if c not in written]
     exact_ids = {c.id for c in exact}
     loose_match = [c for c in loose_match if c.id not in exact_ids][:15]
 

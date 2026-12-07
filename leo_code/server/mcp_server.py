@@ -41,7 +41,8 @@ leo-mcp gives you this repository's real call graph, parsed from the AST (full A
 - To understand code (how X works, where to change Y, why Z fails), call get_context with the question before grepping or opening files: it returns the relevant symbols with their bodies, compressed.
 - For structural facts use graph. It is exact and cites file:line: where (definition), who_calls (direct callers), impact (everything that transitively depends on a symbol), trace (call path from A to B, including frontend fetch -> backend route), guard (impact plus which dependents have no tests).
 - Before changing a function's signature or behavior, run graph op=guard on it.
-- The graph is static: calls through WebSockets, subprocesses, queues, reflection or string-built dispatch are not edges."""
+- The graph is static: calls through WebSockets, subprocesses, queues, reflection or string-built dispatch are not edges.
+- who_calls and impact count calls only: a function used as a value (callback, dict entry) or as a decorator can show no callers. guard also counts Python references to it by name (not decorators, not TS/JS), so "no results" is not proof that nothing uses it."""
 
 _REPO_PROP = {"repo_path": {"type": "string",
                             "description": "Repository root. Defaults to the project the server was started in."}}
@@ -90,7 +91,7 @@ _GRAPH_TOOL = types.Tool(
     ),
     input_schema={"type": "object", "properties": {
         "op": {"type": "string", "enum": list(_GRAPH_OPS)},
-        "symbol": {"type": "string", "description": "Function, method or class name (where/who_calls/impact/guard)."},
+        "symbol": {"type": "string", "description": "Function, method or class name (where/who_calls/impact/guard); with homonyms, `Class.method` or `path/file.py:name`."},
         "src": {"type": "string", "description": "Start symbol (trace)."},
         "dst": {"type": "string", "description": "End symbol (trace)."},
         **_REPO_PROP},
@@ -147,16 +148,27 @@ _gq_cache: dict[str, tuple[int, dict, GraphQuery]] = {}
 
 
 # Guardian por repo, atado al MISMO dict de cápsulas de _gq_cache: si el índice cambia de
-# generación, _repo_graph crea otro dict y el guardián se reconstruye. Construirlo en cada
-# llamada costaba 260 ms en leo-code y 11-18 s en django (augment_refs + test_closure).
+# generación, _repo_graph crea otro dict y el guardián pasa a él con Guardian.update.
+# Construirlo en cada llamada costaba 260 ms en leo-code y 11-18 s en django (augment_refs +
+# test_closure); entero tras cada edición, ~3,4 s en django.
 _guard_cache: dict[str, tuple[dict, Guardian]] = {}
+# ids que link_http_edges mutó en sitio desde el último update del guardián: puede saltarse
+# generaciones (varias ediciones sin un guard en medio)
+_guard_touched: dict[str, set] = {}
 
 
 def _guardian(repo: str, caps: dict) -> Guardian:
     hit = _guard_cache.get(repo)
-    if hit is None or hit[0] is not caps:
-        hit = None                           # soltar el viejo: dos a la vez eran el pico de RAM
-        _guard_cache.pop(repo, None)
+    if hit is not None and hit[0] is not caps:
+        try:
+            hit[1].update(caps, _guard_touched.pop(repo, ()))
+            hit = _guard_cache[repo] = (caps, hit[1])
+        except Exception:
+            log.exception("Guardian.update falló en %s: se reconstruye entero", repo)
+            hit = None
+    if hit is None:
+        _guard_cache.pop(repo, None)         # soltar el viejo: dos a la vez eran el pico de RAM
+        _guard_touched.pop(repo, None)
         hit = _guard_cache[repo] = (caps, Guardian(caps, repo))
     return hit[1]
 
@@ -166,6 +178,7 @@ def _evict_repo(repo: str) -> None:
     seguir observando su árbol ni retener sus cápsulas."""
     _gq_cache.pop(repo, None)
     _guard_cache.pop(repo, None)
+    _guard_touched.pop(repo, None)
     try:
         engine.flush_index(repo)              # no perder lo indexado de ese repo
         engine._get_indexer().stop_watch(repo)
@@ -173,7 +186,18 @@ def _evict_repo(repo: str) -> None:
         pass
 
 
+# Un lock por repo para todo `graph`: `GraphQuery.update` cambia el grafo en sitio y los
+# handlers corren en hilos (asyncio.to_thread); una consulta a medias de un update leería
+# índices mezclados.
+_graph_locks: dict[str, threading.Lock] = {}
+
+
+def _graph_lock(repo: str) -> threading.Lock:
+    return _graph_locks.setdefault(repo, threading.Lock())
+
+
 def _repo_graph(repo: str) -> tuple[dict, GraphQuery]:
+    """Cápsulas y grafo de la generación actual del repo. Llamar con `_graph_lock(repo)`."""
     _index(repo)
     gen = engine.generation(repo)
     hit = _gq_cache.get(repo)
@@ -181,8 +205,21 @@ def _repo_graph(repo: str) -> tuple[dict, GraphQuery]:
         _gq_cache[repo] = _gq_cache.pop(repo)   # el más usado al final (LRU de inserción)
         return hit[1], hit[2]
     caps = {c.id: c for c in engine._repo_caps(engine._get_indexer(), repo)}
-    link_http_edges(caps)  # idempotente: no duplica aristas ya añadidas
-    gq = GraphQuery(caps)
+    touched: set = set()
+    link_http_edges(caps, touched)  # idempotente: no duplica aristas ya añadidas
+    if repo in _guard_cache:
+        _guard_touched.setdefault(repo, set()).update(touched)
+    gq = None
+    if hit:
+        # tras una edición solo se re-resuelve lo afectado (django: ~0,1 s frente a ~0,9 s)
+        gq = hit[2]
+        try:
+            gq.update(caps, touched)
+        except Exception:
+            log.exception("GraphQuery.update falló en %s: se reconstruye entero", repo)
+            gq = None                            # puede haber quedado a medias
+    if gq is None:
+        gq = GraphQuery(caps)
     _gq_cache.pop(repo, None)
     _gq_cache[repo] = (gen, caps, gq)
     while len(_gq_cache) > _GQ_CACHE_MAX:
@@ -261,9 +298,11 @@ def _who_calls(gq: GraphQuery, symbol: str) -> str:
         distinct = len(names) == len(defs)
         if not distinct:
             names = sorted(f"{_qual(c)} @ {c.file_path}:{c.start_line}" for c in defs)
+        narrow = ("Class.method" if distinct
+                  else f"{min(defs, key=lambda c: (c.file_path, c.start_line or 0)).file_path}:{bare}")
         lines.append(f"  {len(defs)} definitions named {bare} ({', '.join(names[:5])}"
                      f"{', …' if len(names) > 5 else ''}): callers of all of them."
-                     + (' Narrow with symbol="Class.method".' if distinct else ""))
+                     f' Narrow with symbol="{narrow}".')
     return "\n".join(lines)
 
 
@@ -275,6 +314,11 @@ def _graph(args: dict) -> str:
     if missing:
         raise ValueError(f"graph op={op} requires: {', '.join(missing)}")
     repo = _repo(args)
+    with _graph_lock(repo):
+        return _graph_op(op, args, repo)
+
+
+def _graph_op(op: str, args: dict, repo: str) -> str:
     caps, gq = _repo_graph(repo)
     if not caps:
         return _empty_msg(repo)

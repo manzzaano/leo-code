@@ -17,11 +17,11 @@ Self-check:  python -m leo_code.core.guardian
 from __future__ import annotations
 
 import os
-from collections import deque
+from functools import lru_cache
 from pathlib import Path
 from dataclasses import dataclass, field
 
-from leo_code.core.graphquery import GraphQuery, Cite
+from leo_code.core.graphquery import GraphQuery, Cite, _is_import
 
 
 @dataclass
@@ -81,26 +81,136 @@ def _in_repo(file_path: str | None, root: str | None) -> Path:
             pass
     return p
 
+@lru_cache(maxsize=1 << 16)
+def _test_file(file_path: str | None, root: str | None, cwd: str | None) -> bool:
+    """¿Es de test el archivo? Una vez por archivo: django tiene 72k cápsulas en 2,4k
+    archivos y `relative_to` por cápsula era casi todo `test_closure`. `cwd` entra en la
+    clave porque `_in_repo` resuelve las rutas relativas con `abspath`."""
+    from leo_code.guard_hook import _is_test_path
+    return _is_test_path(_in_repo(file_path, root))
+
+
+def _copy(c):
+    """Copia con `calls` propia: el guardián aumenta el grafo sin tocar el directo."""
+    import copy
+    cc = copy.copy(c)
+    cc.calls = list(c.calls or [])
+    return cc
+
+
+def _key(c) -> tuple:
+    return c.file_path or "?", c.start_line or 0, c.name
+
+
 class Guardian:
     def __init__(self, capsules: dict, repo: str | None = None):
         # El guardián usa el grafo AUMENTADO con aristas de referencia/dispatch
         # (completitud: cambiar X que se invoca por dict debe marcar a quien lo despacha).
         # Sobre una COPIA de las listas `calls` para NO contaminar el grafo directo y
         # preciso que usan who_calls/trace/where (que se demuestra sound+complete vs ast).
-        import copy
-        from leo_code.core.refgraph import augment_refs
-        aug = {}
-        for k, c in (capsules or {}).items():
-            cc = copy.copy(c)
-            cc.calls = list(c.calls or [])
-            aug[k] = cc
-        augment_refs(aug)
+        from leo_code.core.graphquery import _PyScope
+        from leo_code.core.refgraph import RefIndex
+        aug = {k: _copy(c) for k, c in (capsules or {}).items()}
+        scope = _PyScope(aug.values())     # no mira `calls`: vale antes y después de aumentar
+        self._refs = ix = RefIndex(aug, scope)
+        for c in aug.values():
+            c.calls.extend(ix.edges(c))
+        self._orig = capsules or {}        # de qué cápsulas salen las copias: update compara con ellas
+        self._repo = repo
         self.caps = aug
-        self.gq = GraphQuery(aug)
+        self.gq = GraphQuery(aug, scope)
         self._covered: set[str] | None = None
+        # test_closure: destinos (ids) de cada nodo alcanzado y de las semillas de cada archivo
+        # de test; update solo tira los que pueden haber cambiado (_invalidate)
+        self._rows: dict[str, tuple] = {}
+        self._seeds: dict[str, tuple] = {}
         self._root = os.path.abspath(repo) if repo else None   # la regla de test mira la ruta DENTRO del repo, no sus carpetas padre
         # cita (archivo, línea, nombre) → su cápsula: la cobertura va por definición
-        self._at = {(c.file_path or "?", c.start_line or 0, c.name): c for c in aug.values()}
+        self._at = {_key(c): c for c in aug.values()}
+
+    def update(self, capsules: dict, touched=()) -> bool:
+        """Pasa el guardián a `capsules`, la generación siguiente del mismo repo: copias y
+        aristas de referencia nuevas solo para los archivos cambiados (cápsulas nuevas,
+        quitadas o en `touched`, ids que link_http_edges mutó en sitio) y para las cápsulas
+        que referencian un nombre que pasó de único a repetido o al revés; el grafo, con
+        `GraphQuery.update`. Queda igual que `Guardian(capsules, repo)`. Si cambia el
+        conjunto de archivos, reconstruye entero. Devuelve True si fue incremental."""
+        old, prev = self._orig, self.caps
+        changed = {c.file_path for k, c in capsules.items() if old.get(k) is not c}
+        if len(old) != len(capsules) or changed:
+            changed.update(c.file_path for k, c in old.items() if k not in capsules)
+        # cambia el conjunto de archivos → módulos y paquetes de _PyScope: entero (raro)
+        if changed and {c.file_path for c in old.values()} != {c.file_path for c in capsules.values()}:
+            self.__init__(capsules, self._repo)
+            return False
+        ix = self._refs
+        gone = [c for c in prev.values() if c.file_path in changed]
+        came = [_copy(c) for c in capsules.values() if c.file_path in changed]
+        dirty = ix.change(gone, came)
+        redo = {k for k in touched if k in capsules}
+        if dirty:
+            alias = ix.aliased_in(dirty)
+            redo.update(k for k, c in prev.items()
+                        if c.file_path not in changed and ix.uses(c, dirty, alias))
+        # Copia nueva para todo el archivo de cada cápsula a rehacer, no `calls` mutadas en
+        # sitio: GraphQuery.update quita lo que aportaba cada archivo con sus cápsulas viejas,
+        # y así `_at` se rehace por archivo con el mismo «gana la última» que en frío.
+        redo_files = changed | {capsules[k].file_path for k in redo}
+        new = {c.id: c for c in came}
+        aug, fresh = {}, []
+        for k, c in capsules.items():
+            if c.file_path in redo_files:
+                a = new.get(k) or _copy(c)
+                a.calls.extend(ix.edges(a))
+                fresh.append(a)
+            else:
+                a = prev[k]
+            aug[k] = a
+        for c in prev.values():
+            if c.file_path in redo_files and self._at.get(_key(c)) is c:
+                del self._at[_key(c)]
+        self._at.update((_key(c), c) for c in fresh)
+        self._orig, self.caps, self._covered = capsules, aug, None
+        inc = self.gq.update(aug)
+        ix.scope = self.gq._scope
+        self._invalidate()
+        return inc
+
+    def _invalidate(self) -> None:
+        """Tira las filas de test_closure cuyos saltos pueden haber cambiado en el último
+        `gq.update`: las cápsulas re-resueltas, quien llama por nombre a uno cuyas defs
+        cambiaron (`callers`, `_res`) y las subclases de las clases re-resueltas (su
+        constructor heredado, `ctor_hops`). Validado contra fuerza bruta en django: 64
+        ediciones, 0 nodos con saltos distintos fuera de esta cota."""
+        from leo_code.core.graphquery import _CLASS_TYPES, _norm
+        gq = self.gq
+        if gq.delta is None:                 # grafo construido entero
+            self._rows, self._seeds = {}, {}
+            return
+        ids, files, names = gq.delta
+        hit = set(ids)
+        for k in names:
+            for lst in (gq.callers.get(k, ()), gq._res.get(k, ())):
+                hit.update(c.id for c in lst)
+        sc = gq._scope
+        todo = [k for k in sc.classes if k.split("\0", 1)[0] in files]
+        seen = set(todo)
+        while todo:
+            for sub in sc.subs.get(todo.pop(), ()):
+                if sub not in seen:
+                    seen.add(sub); todo.append(sub)
+        for k in seen:
+            f, name = k.split("\0", 1)
+            hit.update(c.id for c in gq.by_name.get(name, ())
+                       if c.type in _CLASS_TYPES and _norm(c.file_path) == f)
+        seeds = set(files)
+        for i in hit:
+            self._rows.pop(i, None)
+            c = self.caps.get(i)
+            if c is not None:
+                seeds.add(_norm(c.file_path))
+        for f in seeds:
+            self._seeds.pop(f, None)
 
     # ---- cobertura: símbolos alcanzados por algún test ----
     @staticmethod
@@ -109,30 +219,62 @@ class Guardian:
             return True
         # Mismo criterio que el hook: «test» suelto en el nombre del archivo marcaba
         # producto como test (django: testing.py, testserver.py).
-        from leo_code.guard_hook import _is_test_path
-        return (c.name or "").lower().startswith("test_") or _is_test_path(_in_repo(c.file_path, root))
+        return ((c.name or "").lower().startswith("test_")
+                or _test_file(c.file_path, root, root and os.getcwd()))
 
     def test_closure(self) -> set[str]:
         """Ids de las definiciones alcanzables desde algún test (transitivo).
 
         Por definición, con la resolución de llamadas (`_hops`: resueltas → su def; sin
-        resolver → todas las homónimas, no se quita una arista incierta). Por nombre, un
+        resolver → todas las homónimas, no se quita una arista incierta; `x.f()` con `x`
+        desconocido, solo métodos y funciones de módulos importados). Por nombre, un
         test de un `helper` cubría a todos los `helper` del repo."""
         if self._covered is not None:
             return self._covered
+        from leo_code.core.graphquery import _norm
+        tests: dict[str, list] = {}
+        for c in self.caps.values():
+            if self._is_test(c, self._root):
+                tests.setdefault(_norm(c.file_path), []).append(c)
+        old = self._seeds
+        self._seeds = {}
+        q: list = []                      # filas por visitar (pila: el orden da igual)
+        for f, cs in tests.items():
+            r = old.get(f)
+            if r is None:
+                r = self._seed_row(cs)
+            self._seeds[f] = r
+            q.append(r)
         seen: set[str] = set()
-        q: deque = deque(d for c in self.caps.values() if self._is_test(c, self._root)
-                         for d, _, _ in self.gq._hops(c))
+        rows, caps = self._rows, self.caps
         while q:
-            d = q.popleft()
-            if d.id in seen:
-                continue
-            seen.add(d.id)
-            hops = self.gq.ctor_hops(d)   # alcanzar una clase no ejecuta todos sus métodos
-            q.extend(t for t, _, _ in (self.gq._hops(d) if hops is None else hops)
-                     if t.id not in seen)
+            for i in q.pop():
+                if i in seen:
+                    continue
+                seen.add(i)
+                r = rows.get(i)
+                if r is None:
+                    r = rows[i] = self._row(caps[i])
+                q.append(r)
         self._covered = seen
         return seen
+
+    def _row(self, d) -> tuple:
+        """Ids a los que salta `d` al ejecutarse."""
+        hops = self.gq.ctor_hops(d)       # alcanzar una clase no ejecuta todos sus métodos
+        if hops is not None:
+            return tuple({t.id for t, _, _ in hops})
+        return self._seed_row((d,))
+
+    def _seed_row(self, cs) -> tuple:
+        """Ids a los que saltan las cápsulas `cs` (las de test, siempre por sus llamadas)."""
+        out: set[str] = set()
+        for c in cs:
+            res, groups = self.gq._hop_groups(c, strict=True)
+            out.update(t.id for t in res)
+            for g in groups:
+                out.update(t.id for t in g)
+        return tuple(out)
 
     def is_covered(self, sym) -> bool:
         """Una cápsula: ¿la alcanza un test? Un nombre: ¿alguna de sus defs?"""
@@ -159,30 +301,53 @@ class Guardian:
     def changed_symbols(self, diff_text: str) -> list[str]:
         """Mapea las líneas cambiadas de un `git diff` a los símbolos (cápsulas) que
         las contienen. Es el puente diff → grafo."""
+        import codecs
         import re
-        import os
         changes: dict[str, set[int]] = {}   # archivo → líneas (lado nuevo) tocadas
-        cur = None
+        cur, ln = None, 0                   # ln: línea del lado nuevo dentro del hunk
+        old_left = new_left = 0             # líneas que quedan del hunk: dentro, nada es cabecera
         for line in diff_text.splitlines():
-            if line.startswith("+++ b/"):
+            if old_left > 0 or new_left > 0:
+                # solo + y -: el contexto del hunk (3 líneas) es de funciones vecinas sin tocar
+                if line.startswith("+"):
+                    changes[cur].add(ln); ln += 1; new_left -= 1
+                elif line.startswith("-"):
+                    # un borrado no ocupa línea nueva: marca las dos que quedan a sus lados
+                    changes[cur].update((ln - 1, ln)); old_left -= 1
+                elif line.startswith(" ") or line == "":
+                    ln += 1; old_left -= 1; new_left -= 1
+                continue                    # «\ No newline at end of file»
+            if line.startswith("diff --git"):
+                cur = None
+            elif line.startswith('+++ "b/'):
+                # ruta con caracteres no ASCII o especiales: git la cita con escapes en octal
+                raw = line[4:].rstrip("\t").strip()[1:-1]
+                cur = codecs.escape_decode(raw.encode("latin-1", "backslashreplace"))[0] \
+                    .decode("utf-8", "replace")[2:]
+                changes.setdefault(cur, set())
+            elif line.startswith("+++ b/"):
                 cur = line[6:].strip()
                 changes.setdefault(cur, set())
             elif line.startswith("@@") and cur is not None:
-                m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                m = re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
                 if m:
-                    start = int(m.group(1)); count = int(m.group(2) or 1)
-                    changes[cur].update(range(start, start + max(count, 1)))
-        # cápsulas cuyo rango [start,end] solapa con líneas cambiadas del mismo archivo
+                    old_left, ln = int(m.group(1) or 1), int(m.group(2))
+                    new_left = int(m.group(3) or 1)
+        # cápsulas cuyo rango [start,end] solapa con líneas cambiadas del mismo archivo; la
+        # ruta del diff es relativa a la raíz de git: se empareja por ruta, no por nombre
         out: list[str] = []
         seen: set[str] = set()
         for c in self.caps.values():
             cf = (c.file_path or "").replace("\\", "/")
             for f, lines in changes.items():
-                if cf.endswith(f) or os.path.basename(cf) == os.path.basename(f):
+                if cf == f or cf.endswith("/" + f) or f.endswith("/" + cf):
                     lo, hi = getattr(c, "start_line", 0), getattr(c, "end_line", 0)
+                    # un import lleva el tipo de lo importado, pero no es código cambiado;
+                    # constantes y variables de módulo son nodos del grafo (augment_refs)
                     if any(lo <= ln <= hi for ln in lines) and c.name not in seen \
                             and c.type in ("function", "method", "class", "endpoint",
-                                           "component", "async_function"):
+                                           "component", "async_function", "constant",
+                                           "variable") and not _is_import(c):
                         seen.add(c.name); out.append(c.name)
                     break
         return out

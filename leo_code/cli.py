@@ -42,13 +42,25 @@ def _uv_cache_dir() -> str | None:
 
 
 def _ephemeral(path: str) -> bool:
-    """¿Está en la caché de uv (lo que corre `npx`/`uvx`)? La doc de uv trata esos entornos
-    como desechables: `uv cache clean` los borra.
+    """¿Está en una caché que su dueño borra (`npx`/`uvx`, `uv run --with`, `pipx run`)?
+    La doc de uv trata esos entornos como desechables (`uv cache clean`); pipx borra los de
+    `pipx run` a los 14 días de crearlos (`TEMP_VENV_EXPIRATION_THRESHOLD_DAYS`).
 
-    Primero la señal documentada (dentro de `uv cache dir`); si no, el bucket `archive-v*`
-    donde uv crea esos entornos (no documentado), que cubre `uvx --no-cache`: ahí el entorno
-    vive en un temporal fuera de `uv cache dir`.
+    Primero un `CACHEDIR.TAG` en una carpeta padre (estándar bford.info/cachedir: «esto es
+    caché»; lo escriben uv y pipx en la raíz de su caché). La de la raíz de un venv
+    (`pyvenv.cfg`) no cuenta: uv la pone también en venvs y tools permanentes.
+    Luego `uv cache dir`; si no, el bucket `archive-v*` donde uv crea esos entornos (no
+    documentado), que cubre `uvx --no-cache`: ahí el entorno vive en un temporal sin etiqueta.
     """
+    d = os.path.dirname(os.path.abspath(path))
+    while True:
+        if (os.path.isfile(os.path.join(d, "CACHEDIR.TAG"))
+                and not os.path.isfile(os.path.join(d, "pyvenv.cfg"))):
+            return True
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
     cache = _uv_cache_dir()
     if cache:
         p, c = (os.path.normcase(os.path.abspath(x)) for x in (path, cache))
@@ -58,6 +70,11 @@ def _ephemeral(path: str) -> bool:
         except ValueError:   # otra unidad en Windows
             pass
     return "archive-v" in path.replace("\\", "/")
+
+
+_EPHEMERAL_WHY = ("leo-mcp is running from a temporary cache (npx, uvx or pipx run)"
+                  " that uv or pipx may delete")
+_INSTALL_HINT = "`uv tool install leo-mcp` (or `pipx install leo-mcp`)"
 
 
 def _launch() -> list[str]:
@@ -187,7 +204,7 @@ def cmd_doctor(args) -> int:
     elif installed is False:
         row("guard hook", None, stale)
     elif _ephemeral(sys.executable):
-        row("guard hook", None, "not installed here (needs `uv tool install leo-mcp`, then leo-mcp init)")
+        row("guard hook", None, f"not installed here (needs {_INSTALL_HINT}, then leo-mcp init)")
     else:
         row("guard hook", None, "not installed here (run: leo-mcp init)")
     row("cache", None, str(engine._CACHE_DIR))
@@ -242,14 +259,17 @@ def _hook_python_ok(settings_text: str, module: str) -> bool | None:
 def _install_hook(target: Path, event: str, matcher: str, module: str) -> int:
     """Añade un hook de leo a un settings.json de Claude Code, sin pisar lo que haya.
     Idempotente; si el intérprete cambió de sitio, re-apunta la entrada existente."""
-    data = {}
-    if target.exists():
-        try:
-            data = json.loads(target.read_text(encoding="utf-8") or "{}")
-        except json.JSONDecodeError as e:
-            print(f"{target} is not valid JSON ({e}); not touching it.", file=sys.stderr)
-            return 1
-    entries = data.setdefault("hooks", {}).setdefault(event, [])
+    data, err = _read_config(target)
+    if not err:
+        hooks = data.setdefault("hooks", {})
+        if not isinstance(hooks, dict):
+            err = '"hooks" is not a JSON object'
+        elif not isinstance(hooks.setdefault(event, []), list):
+            err = f'"hooks.{event}" is not a list'
+    if err:
+        print(f"{target}: {err}; not touching it.", file=sys.stderr)
+        return 1
+    entries = hooks[event]
     command = _hook_command(module)
     for group in entries:
         for h in group.get("hooks", []):
@@ -285,19 +305,33 @@ def _maybe_hook(args, root: Path) -> int:
     Solo Claude Code: es el único harness con PreToolUse."""
     if args.client == "claude" and not getattr(args, "no_hook", False):
         if _ephemeral(sys.executable):
-            # El hook apunta a este intérprete (ver _hook_command): desde la caché de uv
-            # fallaría en cada edición el día que uv lo borre.
-            print("Guard hook not installed: leo-mcp is running from uv's cache (npx/uvx),"
-                  " which uv may delete. To get it: `uv tool install leo-mcp`, then run"
-                  " `leo-mcp init` again.")
+            # El hook apunta a este intérprete (ver _hook_command): desde una caché
+            # fallaría en cada edición el día que uv o pipx la borren.
+            print(f"Guard hook not installed: {_EPHEMERAL_WHY}. To get it: {_INSTALL_HINT},"
+                  " then run `leo-mcp init` again.")
             return 0
         return _install_guard_hook(root)
     return 0
 
 
+def _read_config(target: Path) -> tuple[dict | None, str | None]:
+    """(datos, None) o (None, motivo). Nunca reescribir una config que no entendemos:
+    se perderían otros servers o ajustes del usuario. Acepta BOM (Notepad, PowerShell 5)."""
+    if not target.exists():
+        return {}, None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8-sig") or "{}")
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        return None, f"not valid JSON ({e})"
+    if not isinstance(data, dict):
+        return None, "the top level is not a JSON object"
+    return data, None
+
+
 def _write_json(target: Path, data: dict) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    # ensure_ascii=False: el texto del usuario (año, ruta con ñ) queda como lo escribió
+    target.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def _user_settings() -> Path:
@@ -338,8 +372,8 @@ def _init_user(args) -> int:
     if getattr(args, "no_hook", False):
         return 0
     if _ephemeral(sys.executable):
-        print("Hooks not installed: leo-mcp is running from uv's cache (npx/uvx), which uv may"
-              " delete. To get them: `uv tool install leo-mcp`, then run `leo-mcp init --user` again.")
+        print(f"Hooks not installed: {_EPHEMERAL_WHY}. To get them: {_INSTALL_HINT},"
+              " then run `leo-mcp init --user` again.")
         return 0
     target = _user_settings()
     code = _install_hook(target, "PreToolUse", "Edit|Write", "leo_code.guard_hook")
@@ -364,6 +398,8 @@ def cmd_init(args) -> int:
         # json.dumps escapa como una cadena básica de TOML (rutas de Windows con \)
         print(f"command = {json.dumps(launch[0])}")
         print("args = [" + ", ".join(json.dumps(a) for a in launch[1:]) + "]")
+        # la doc de Codex da 10 s de arranque; uvx en frío tarda ~10 s en responder
+        print("startup_timeout_sec = 60")
         return 0
     std = {"command": launch[0], "args": launch[1:]}
     target, key, entry = {
@@ -371,17 +407,22 @@ def cmd_init(args) -> int:
         "cursor": (root / ".cursor" / "mcp.json", "mcpServers", std),
         "opencode": (root / "opencode.json", "mcp", {"type": "local", "command": launch, "enabled": True}),
     }[args.client]
-    data = {}
-    if target.exists():
-        try:
-            data = json.loads(target.read_text(encoding="utf-8") or "{}")
-        except json.JSONDecodeError as e:
-            # Nunca reescribir una config que no entendemos: se perderían otros servers.
-            print(f"{target} is not valid JSON ({e}); not touching it. Add manually:\n"
-                  + json.dumps({key: {"leo-mcp": entry}}, indent=2), file=sys.stderr)
-            return 1
-    servers = data.setdefault(key, {})
+    manual = json.dumps({key: {"leo-mcp": entry}}, indent=2)
+    data, err = _read_config(target)
+    if not err and not isinstance(data.setdefault(key, {}), dict):
+        err = f'"{key}" is not a JSON object'
+    if err:
+        print(f"{target}: {err}; not touching it. Add manually:\n{manual}", file=sys.stderr)
+        return 1
+    servers = data[key]
     old = servers.get("leo-mcp")
+    if isinstance(old, dict) and ("url" in old or old.get("type", "stdio") not in ("stdio", "local")):
+        # Una entrada remota (http/sse) con `command` añadido la sigue leyendo el cliente
+        # como remota (probado con Claude Code): "Updated" sería mentira. leo-mcp solo
+        # habla stdio, así que es un montaje propio del usuario (proxy, túnel): no se toca.
+        print(f"leo-mcp in {target} points to a remote server ({old.get('url', old.get('type'))});"
+              f" leaving it as is. To run it locally, replace that entry with:\n{manual}")
+        return _maybe_hook(args, root)
     # Repuntar una config vieja (p. ej. la de 0.3.0 a git+https) sin perder las claves
     # que haya puesto el usuario, como `env`.
     new = {**old, **entry} if isinstance(old, dict) else entry

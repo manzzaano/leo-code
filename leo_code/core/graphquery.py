@@ -18,7 +18,9 @@ import ast
 import builtins
 import re
 import sys
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
+from itertools import groupby
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
@@ -78,6 +80,13 @@ class Proof:
 _JS_FAMILY = {"javascript", "typescript", "js", "ts", "jsx", "tsx"}
 
 
+def _defsig(cs) -> set:
+    """Lo que mira un salto por nombre de sus destinos (`_call_targets`, `_fams`, el filtro de
+    `x.f()` suelto): si no cambia, quien llama por ese nombre va a los mismos ids."""
+    return {(c.id, c.type, GraphQuery._is_def(c), _is_import(c), "class" in (c.properties or {}))
+            for c in cs}
+
+
 def _family(c) -> str:
     lang = (getattr(c, "language", "") or "").lower()
     return "js" if lang in _JS_FAMILY else lang
@@ -115,8 +124,23 @@ def _pos(c) -> tuple:
 
 
 def _bare(name: str) -> str:
-    """Nombre base sin calificador de clase/módulo: 'A.method' → 'method'."""
+    """Nombre base sin calificador de clase/módulo ni archivo: 'a.py:A.method' → 'method'."""
+    if ":" in name:
+        name = _split_file(name)[1]
     return name.split(".")[-1]
+
+
+def _split_file(name: str) -> tuple[str, str]:
+    """`ruta/a.py:nombre` → ("ruta/a.py", "nombre"); sin archivo → ("", name). Acota
+    funciones de módulo homónimas, que `Clase.método` no distingue."""
+    path, sep, sym = name.rpartition(":")
+    return (_norm(path), sym) if sep and "." in path and sym else ("", name)
+
+
+def _in_file(c, path: str) -> bool:
+    """¿Está `c` en `path`? Por segmentos completos: `b.py` no casa con `sub/ab.py`."""
+    f = _norm(c.file_path)
+    return f == path or f.endswith("/" + path)
 
 
 def _norm(path: str) -> str:
@@ -154,6 +178,13 @@ class _PyScope:
     """
 
     def __init__(self, caps):
+        # archivo llamante → archivos que consultó al resolver (módulos, re-exports, MRO,
+        # subclases). Cota superior: GraphQuery.update re-resuelve solo los que consultaron
+        # un archivo editado. Lo global (módulos, jerarquía) lo comprueba derive.
+        self.deps: dict[str, set] = {}
+        self._cur: set | None = None        # deps del archivo que se está resolviendo
+        self._mfiles: dict[str, frozenset] = {}
+        self._dfiles: dict[str, frozenset] = {}
         self.files: set[str] = set()
         self.top = defaultdict(lambda: defaultdict(list))   # archivo → nombre → defs top-level
         self.binds = defaultdict(dict)                      # archivo → nombre local → enlace
@@ -162,28 +193,12 @@ class _PyScope:
         # clase y una lista por método eran ~70k contenedores vivos más, y el GC recorriéndolos
         # se comía el presupuesto del chequeo (e).
         self.methods: dict[str, object] = {}                # "clase\0nombre" → def o tupla de defs
+        # `if TYPE_CHECKING: def m`: no existe en ejecución (la MRO sigue), pero el type checker
+        # y jedi lo dan como destino → se une al primer método real
+        self.stubs: dict[str, object] = {}
         self.classes: dict[str, list] = {}                  # clase → formas de sus bases
         pkgs = set()
-        for c in caps:
-            if (getattr(c, "language", "") or "") != "python":
-                continue
-            f = _norm(c.file_path)
-            self.files.add(f)
-            if f.endswith("/__init__.py"):
-                pkgs.add(f.rsplit("/", 1)[0])
-            props = c.properties or {}
-            if "bind" in props:
-                self.binds[f][props["bind"][0]] = props["bind"]
-            elif c.type not in _NOT_DEFS and c.content:
-                if "class" in props:
-                    mk = f"{f}\0{props['class']}\0{c.name}"
-                    prev = self.methods.get(mk)
-                    self.methods[mk] = c if prev is None else (
-                        prev if isinstance(prev, tuple) else (prev,)) + (c,)
-                else:
-                    self.top[f][c.name].append(c)
-                    if "bases" in props:
-                        self.classes[f"{f}\0{c.name}"] = props["bases"]
+        self._ingest(caps, pkgs)
         # módulo con puntos → archivos. Sin raíces de sys.path: vale cualquier sufijo de la
         # ruta que empiece fuera de un paquete (su carpeta no tiene __init__.py).
         # ponytail: un __init__.py vacío no deja cápsulas → esa carpeta parece raíz y puede
@@ -210,7 +225,18 @@ class _PyScope:
         # jerarquía: bases resueltas con los imports (las de fuera del repo no entran)
         self._loose: list[tuple] = []      # (nombre de la base desconocida, clase que hereda)
         self._ext: set[str] = set()        # clases con una base de fuera del repo (no builtin)
-        self.bases = {k: self._class_keys(k, forms) for k, forms in self.classes.items()}
+        # archivo de clases → archivos que consultó al resolver sus bases (derive recalcula
+        # solo las clases cuyos archivos consultaron uno editado)
+        self.bdeps: dict[str, set] = {}
+        self.bases = {}
+        for k, forms in self.classes.items():
+            f = k.split("\0", 1)[0]
+            cur = self.bdeps.get(f)
+            if cur is None:
+                cur = self.bdeps[f] = {f}
+            self._cur = cur
+            self.bases[k] = self._class_keys(k, forms)
+        self._cur = None
         subs = defaultdict(list)
         for k, bs in self.bases.items():
             for b in bs:
@@ -230,22 +256,108 @@ class _PyScope:
         self._sub_builtins = {n for fs in self.classes.values() for n, r in fs if not r and n in _BUILTIN_TYPES}
         self._mros: dict[str, tuple] = {}
         self._descs: dict[str, tuple] = {}
+        self._imp: dict[str, set] = {}
+
+    def _ingest(self, caps, pkgs: set) -> None:
+        """Tablas por archivo (top, binds, methods, classes) de las cápsulas Python de `caps`."""
+        for c in caps:
+            if (getattr(c, "language", "") or "") != "python":
+                continue
+            f = _norm(c.file_path)
+            self.files.add(f)
+            if f.endswith("/__init__.py"):
+                pkgs.add(f.rsplit("/", 1)[0])
+            props = c.properties or {}
+            if "bind" in props:
+                self.binds[f][props["bind"][0]] = props["bind"]
+            elif c.type not in _NOT_DEFS and c.content:
+                if "class" in props:
+                    table = self.stubs if props.get("typing_only") else self.methods
+                    mk = f"{f}\0{props['class']}\0{c.name}"
+                    prev = table.get(mk)
+                    table[mk] = c if prev is None else (
+                        prev if isinstance(prev, tuple) else (prev,)) + (c,)
+                else:
+                    self.top[f][c.name].append(c)
+                    if "bases" in props:
+                        self.classes[f"{f}\0{c.name}"] = props["bases"]
+
+    @classmethod
+    def derive(cls, prev: "_PyScope", changed: set, caps) -> "_PyScope | None":
+        """Ámbito de la generación siguiente sin recorrer el repo: las tablas de `prev` salvo
+        las de los archivos `changed` (rutas normalizadas), rehechas con sus cápsulas nuevas
+        `caps`. Módulos y jerarquía se reutilizan si no cambian; las bases se recalculan y se
+        comparan (su resolución consulta otros archivos). None si cambian los archivos, las
+        clases o la jerarquía: el llamante reconstruye entero."""
+        caps = list(caps)
+        present = {_norm(c.file_path) for c in caps if (getattr(c, "language", "") or "") == "python"}
+        if any((f in present) != (f in prev.files) for f in changed):
+            return None                          # archivo Python nuevo o sin cápsulas: otros módulos
+        new = cls.__new__(cls)
+        new.deps, new._cur = {}, None
+        new.files, new.mods, new.tops = prev.files, prev.mods, prev.tops
+        new.top = defaultdict(lambda: defaultdict(list),
+                              {f: d for f, d in prev.top.items() if f not in changed})
+        new.binds = defaultdict(dict, {f: d for f, d in prev.binds.items() if f not in changed})
+        pre = tuple(f + "\0" for f in changed)
+        new.methods = {k: v for k, v in prev.methods.items() if not k.startswith(pre)}
+        new.stubs = {k: v for k, v in prev.stubs.items() if not k.startswith(pre)}
+        new.classes = {k: v for k, v in prev.classes.items() if not k.startswith(pre)}
+        new._ingest(caps, set())
+        if new.classes != prev.classes:
+            return None
+        new.classes = prev.classes               # mismo contenido y el orden de siempre
+        for f in changed:
+            if f in new.top:
+                new.top[f].default_factory = None
+        new.top.default_factory = new.binds.default_factory = None
+        # bases de las clases cuyos archivos consultaron uno editado: si salen iguales, la
+        # jerarquía entera es la misma
+        hit = set(changed)
+        hit.update(f for f, ds in prev.bdeps.items() if not ds.isdisjoint(changed))
+        todo = [k for k in prev.classes if k.split("\0", 1)[0] in hit]
+        new._loose, new._ext, fresh = [], set(), {}
+        for k in todo:
+            f = k.split("\0", 1)[0]
+            new._cur = fresh.get(f) or fresh.setdefault(f, {f})
+            same = new._class_keys(k, prev.classes[k]) == prev.bases[k]
+            new._cur = None
+            if not same:
+                return None
+        todo_set = set(todo)
+        if new._ext != prev._ext & todo_set or new._loose != [x for x in prev._loose if x[1] in todo_set]:
+            return None
+        new.bases, new._ext, new._loose = prev.bases, prev._ext, prev._loose
+        new.bdeps = {**prev.bdeps, **fresh}
+        new.subs, new._sub_builtins = prev.subs, prev._sub_builtins
+        # misma jerarquía → mismas MRO y subclases: las cachés valen tal cual
+        new._mros, new._descs, new._mfiles, new._dfiles = prev._mros, prev._descs, prev._mfiles, prev._dfiles
+        new._memo, new._imp = {}, {}
+        return new
 
     def _mod_files(self, mod: str, level: int, here: str) -> list | None:
         """Archivos del módulo: lista, [] = fuera del repo, None = no se sabe."""
         if level:
             base = here.rsplit("/", level)[0]
             path = base + ("/" + mod.replace(".", "/") if mod else "")
-            return [f for f in (path + ".py", path + "/__init__.py") if f in self.files] or None
+            out = [f for f in (path + ".py", path + "/__init__.py") if f in self.files] or None
+            if out and self._cur is not None:
+                self._cur.update(out)
+            return out
         hit = self.mods.get(mod)
         if hit:
-            return [hit] if isinstance(hit, str) else hit
+            out = [hit] if isinstance(hit, str) else hit
+            if self._cur is not None:
+                self._cur.update(out)
+            return out
         top = mod.split(".")[0]
         return [] if top in sys.stdlib_module_names or top not in self.tops else None
 
     def _in_module(self, files: list, attr: str, depth: int) -> list | None:
         """Defs `attr` de esos archivos, siguiendo re-exports (`from .b import run` en un __init__)."""
         out, external = [], False
+        if self._cur is not None:
+            self._cur.update(files)
         for f in files:
             if attr in self.top.get(f, _NONE):
                 out += self.top[f][attr]
@@ -333,6 +445,30 @@ class _PyScope:
         self._mros[k] = tuple(out)
         return self._mros[k]
 
+    def _seen_mro(self, k: str) -> tuple:
+        """`_mro` anotando en las deps del archivo en curso los archivos de esa MRO."""
+        mro = self._mro(k)
+        if self._cur is not None:
+            fs = self._mfiles.get(k)
+            if fs is None:
+                fs = self._mfiles[k] = frozenset(x.split("\0", 1)[0] for x in mro if x[0] != "\0")
+            self._cur |= fs
+        return mro
+
+    def _seen_desc(self, k: str) -> None:
+        """Deps de despachar sobre `k`: sus subclases y las MRO que `_dispatch` puede recorrer
+        (las de una sola base se cubren con la de su padre, que también está aquí)."""
+        fs = self._dfiles.get(k)
+        if fs is None:
+            out = {x.split("\0", 1)[0] for x in self._mro(k) if x[0] != "\0"}
+            for sub in self._desc(k):
+                out.add(sub.split("\0", 1)[0])
+                b = self.bases.get(sub, ())
+                if not (len(b) == 1 and b[0][0] != "\0"):
+                    out.update(x.split("\0", 1)[0] for x in self._mro(sub) if x[0] != "\0")
+            fs = self._dfiles[k] = frozenset(out)
+        self._cur |= fs
+
     def _desc(self, k: str) -> tuple:
         """La clase `k` y todas sus subclases del repo."""
         hit = self._descs.get(k)
@@ -349,28 +485,35 @@ class _PyScope:
     def _lookup(self, k: str, name: str, after: str | None = None):
         """Primer `name` en la MRO de `k` (solo después de `after`, para `super()`).
         None si antes de encontrarlo aparece una base desconocida: podría estar en ella."""
-        mro = self._mro(k)
+        mro = self._seen_mro(k)
         if after is not None:
             if after not in mro:
                 return ()
             mro = mro[mro.index(after) + 1:]
+        stubs: tuple = ()
         for cls in mro:
+            st = self.stubs.get(f"{cls}\0{name}")
+            if st:
+                stubs += st if isinstance(st, tuple) else (st,)
             ms = self.methods.get(f"{cls}\0{name}")
             if ms:
-                return ms if isinstance(ms, tuple) else (ms,)
+                return (ms if isinstance(ms, tuple) else (ms,)) + stubs
             if cls[0] == "\0":
                 # ponytail: los ancestros de la base desconocida no se ven; si uno es clase del
                 # repo, la MRO real la pondría detrás (pierde precisión al cortar, no recall)
                 return None
-        return ()
+        return stubs
 
     def _dispatch(self, k: str, name: str, sup: bool):
         """`self.name()` (o `super().name()`) en la clase `k`: la clase y cada subclase.
         Es `_lookup` por cada subclase, en línea: con miles de subclases (los modelos de
         django) la llamada por subclase era la mitad del chequeo (e)."""
+        if self._cur is not None:
+            self._seen_desc(k)
         methods, mros, bases, owners = self.methods, self._mros, self.bases, set()
+        stubs, stub_owners = self.stubs, set()
         for sub in self._desc(k):
-            if sub != k and f"{sub}\0{name}" not in methods:
+            if sub != k and f"{sub}\0{name}" not in methods and f"{sub}\0{name}" not in stubs:
                 b = bases[sub]
                 if len(b) == 1 and b[0][0] != "\0":
                     # una sola base y no redefine `name`: su MRO es [sub] + la del padre, que
@@ -382,6 +525,8 @@ class _PyScope:
                     continue        # subclase unida por nombre: su MRO tras `k` no se conoce
                 mro = mro[mro.index(k) + 1:]
             for c in mro:
+                if stubs and f"{c}\0{name}" in stubs:
+                    stub_owners.add(c)
                 if f"{c}\0{name}" in methods:
                     owners.add(c)   # el primer `name` de esta MRO
                     break
@@ -389,11 +534,11 @@ class _PyScope:
                     if sup or k in mro:
                         return None
                     break           # subclase unida por nombre: lo heredado ya lo cubre `k`
-        if not owners:
+        if not owners and not stub_owners:
             return None
         out = {}
-        for c in owners:
-            ms = methods[f"{c}\0{name}"]
+        for c, table in [(c, methods) for c in owners] + [(c, stubs) for c in stub_owners]:
+            ms = table[f"{c}\0{name}"]
             for d in ms if isinstance(ms, tuple) else (ms,):
                 out[d.id] = d
         # la def suelta si es una (lo normal), tupla si son varias: una lista por entrada de
@@ -417,17 +562,22 @@ class _PyScope:
         self.resolve(caller, [(name, recv)], by_name, resolved)
         return None if by_name else list(resolved.values())
 
-    def resolve(self, caller, forms, by_name: list, resolved: dict) -> None:
+    def resolve(self, caller, forms, by_name: list, resolved: dict, loose: list | None = None) -> None:
         """`targets` de cada forma de llamada de `caller`: el nombre va a `by_name` si no se
-        decide, sus defs a `resolved` (id → def) si sí. Ruta normalizada una vez y sin
-        objetos por llamada: corre por cada símbolo al reconstruir el grafo (chequeo (e))."""
+        decide, sus defs a `resolved` (id → def) si sí. Con `loose`, los `x.nombre()` con `x`
+        desconocido van ahí y no a `by_name`. Ruta normalizada una vez y sin objetos por
+        llamada: corre por cada símbolo al reconstruir el grafo (chequeo (e))."""
         here = _norm(caller.file_path)
         if here not in self.files:
             by_name += [n for n, _ in forms]
             return
+        cur = self.deps.get(here)
+        if cur is None:
+            cur = self.deps[here] = {here}
+        self._cur = cur
         props = caller.properties or {}
         lb = props.get("local_binds")
-        local = {b[0]: b for b in lb} if lb else {}
+        local = _by_name(lb) if lb else {}
         cls, me = props.get("class"), props.get("self_arg")
         lt = props.get("local_types") or _NONE
         pt = props.get("param_types") or _NONE
@@ -473,10 +623,18 @@ class _PyScope:
                         resolved[d.id] = d
                 continue
             if recv and recv not in local and recv not in binds and recv not in top:
-                by_name.append(name)          # obj.foo(), a.b.foo(): por nombre
+                (by_name if loose is None else loose).append(name)   # obj.foo(), a.b.foo(): por nombre
                 continue
             if (recv or name) in local:       # import dentro de la función: tapa al del archivo
-                t = self._bound(local[recv or name], name, recv, here)
+                b = local[recv or name]
+                for x in b if type(b) is tuple else (b,):
+                    t = self._bound(x, name, recv, here)
+                    if t is None:
+                        by_name.append(name)
+                    else:
+                        for d in t:
+                            resolved[d.id] = d
+                continue
             else:
                 # mismo archivo + receptor + nombre → mismo destino. Clave str: el GC no la rastrea
                 key = f"{recv}.{name}" if recv else name
@@ -508,6 +666,9 @@ class _PyScope:
             ks = self._form_keys(c, m, local, top, binds, here)
             if not ks:
                 return None
+            # varios imports de C: si una clase no tiene `name` a la vista, la otra no decide
+            if type(local.get(m or c)) is tuple and any(self._explicit([k], name) is None for k in ks):
+                return None
             keys += ks
         return self._explicit(keys, name) if keys else []
 
@@ -523,7 +684,7 @@ class _PyScope:
             return None if c == "object" or any(issubclass(getattr(builtins, n), bt) for n in self._sub_builtins) else ()
         out = {}
         for k in self._form_keys(c, m, local, top, binds, here) or [None]:
-            if k is None or any(n == "Protocol" for a in self._mro(k) for n, _ in self.classes.get(a, ())):
+            if k is None or any(n == "Protocol" for a in self._seen_mro(k) for n, _ in self.classes.get(a, ())):
                 return None
             t = self._dispatch(k, name, False)
             if t is None:
@@ -538,6 +699,9 @@ class _PyScope:
     def _form_keys(self, c: str, m: str, local, top, binds, here: str) -> list:
         """Clases del repo a las que apunta el nombre `C` / `m.C` desde este archivo."""
         b = local.get(m or c) or binds.get(m or c)
+        if type(b) is tuple:
+            each = [self._form_keys(c, m, {m or c: x}, top, binds, here) for x in b]
+            return list(dict.fromkeys(k for ks in each for k in ks)) if all(each) else []
         if m:
             defs = self._bound(b, c, m, here) if b else None
         else:
@@ -551,6 +715,29 @@ class _PyScope:
             return self._bind_targets(b, here)
         files = self._bind_module(b, here)
         return files if not files else self._in_module(files, name, 0)
+
+    def imported_files(self, caller) -> set:
+        """Archivos del repo que importa el archivo de `caller` (más sus imports locales)."""
+        here = _norm(caller.file_path)
+        out = self._imp.get(here)
+        if out is None:
+            out = self._imp[here] = {f for b in self.binds.get(here, _NONE).values()
+                                     for f in self._bind_module(b, here) or ()}
+        lb = (caller.properties or {}).get("local_binds")
+        return out | {f for b in lb for f in self._bind_module(b, here) or ()} if lb else out
+
+
+def _by_name(binds: list) -> dict:
+    """Imports de una función: nombre local → su enlace, o tupla de enlaces si el nombre se
+    importa de varios sitios (`if x: from a import f` / `else: from b import f`): cualquiera
+    puede ser el que corre."""
+    out = {}
+    for b in binds:
+        prev = out.setdefault(b[0], b)
+        if prev != b:
+            many = prev if type(prev) is tuple else (prev,)
+            out[b[0]] = many if b in many else many + (b,)
+    return out
 
 
 def _is_import(c) -> bool:
@@ -568,45 +755,66 @@ def _is_aux_path(c) -> bool:
     return any(p in ("tests", "test", "benchmark", "benchmarks") for p in parts)
 
 
+def _index_names(caps, by_name) -> None:
+    for c in caps:
+        by_name[c.name].append(c)
+        by_name[_bare(c.name)].append(c)
+
+
+def _index_calls(caps, scope, callers, res, qref) -> None:
+    """Aristas de llamada de `caps`, en su orden: resueltas → `res` por nombre de la def; el
+    resto → `callers` por nombre; refs `ruta.py:nombre` de refgraph → `res` y `qref`."""
+    pending, resolved = [], {}              # reutilizados: menos objetos → menos pasadas del GC
+    for c in caps:
+        calls = getattr(c, "calls", None) or []
+        props = c.properties or {}
+        forms = props.get("call_forms")
+        if forms is None:
+            by_name = calls
+        else:
+            pending.clear(); resolved.clear()
+            pending += calls[props.get("n_calls", len(calls)):]
+            scope.resolve(c, forms, pending, resolved)
+            for d in resolved.values():
+                res[_bare(d.name)].append(c)
+            by_name = pending
+        for callee in by_name:
+            if ":" in callee and _split_file(callee)[0]:
+                res[_bare(callee)].append(c)
+                qref.setdefault(c.id, []).append(callee)
+                continue
+            callers[callee].append(c)
+            callers[_bare(callee)].append(c)
+
+
 class GraphQuery:
     """Índices deterministas sobre un store de cápsulas (id -> Capsule)."""
 
-    def __init__(self, capsules: dict):
+    def __init__(self, capsules: dict, scope: "_PyScope | None" = None):
         self.caps = capsules or {}
         # defaultdict al construir: `setdefault(k, [])` crea una lista por llamada aunque la
         # clave exista, y esa basura dispara pasadas del GC dentro del chequeo (e).
         self.by_name: dict[str, list] = defaultdict(list)
         self.callers: dict[str, list] = defaultdict(list)   # callee_name -> [cápsulas que lo llaman]
-        for c in self.caps.values():
-            self.by_name[c.name].append(c)
-            self.by_name[_bare(c.name)].append(c)
+        _index_names(self.caps.values(), self.by_name)
         # Cada llamada con forma conocida se intenta resolver (_PyScope). Resuelta → arista
         # exacta caller→def (`_res`, por nombre de la def); sin resolver → por nombre, como
         # siempre. `calls` sin forma (otros lenguajes, refs que añade refgraph) → por nombre.
-        self._scope = scope = _PyScope(self.caps.values())
+        self._scope = scope = scope or _PyScope(self.caps.values())
         self._res: dict[str, list] = defaultdict(list)   # nombre base de la def → callers resueltos
-        pending, resolved = [], {}              # reutilizados: menos objetos → menos pasadas del GC
-        for c in self.caps.values():
-            calls = getattr(c, "calls", None) or []
-            props = c.properties or {}
-            forms = props.get("call_forms")
-            if forms is None:
-                by_name = calls
-            else:
-                pending.clear(); resolved.clear()
-                pending += calls[props.get("n_calls", len(calls)):]
-                scope.resolve(c, forms, pending, resolved)
-                for d in resolved.values():
-                    self._res[_bare(d.name)].append(c)
-                by_name = pending
-            for callee in by_name:
-                self.callers[callee].append(c)
-                self.callers[_bare(callee)].append(c)
+        # caller id → refs `ruta.py:nombre` de refgraph: cuentan solo para la def de ese archivo
+        self._qref: dict[str, list] = {}
+        _index_calls(self.caps.values(), scope, self.callers, self._res, self._qref)
         # Familias de lenguaje por nombre, precomputadas: _edge_ok se llama UNA VEZ POR
         # ARISTA y resolverlas ahí costaba un _resolve() (con sort) por arista — a escala
         # real (296k símbolos, nombres muy repetidos) eso disparó who_calls ×54 e impact
         # ×42 y tumbó el SLA del chequeo (d). Aquí es O(1) por arista.
         self._resolved: dict[str, list] = {}   # memo de _resolve: el grafo no cambia tras construirse
+        self._targets: dict[str, list] = {}    # memo de _call_targets (test_closure: 3 M filtros en django)
+        # Qué re-resolvió el último update, para quien guarda datos derivados del grafo
+        # (Guardian._rows): (ids de las cápsulas re-resueltas, viejas y nuevas; sus archivos
+        # normalizados; nombres cuyas defs cambiaron). None = construido entero.
+        self.delta: tuple | None = None
         self._fams: dict[str, set] = defaultdict(set)
         for c in self.caps.values():
             if self._is_def(c):
@@ -615,6 +823,103 @@ class GraphQuery:
                 self._fams[_bare(c.name)].add(fam)
         for d in (self.by_name, self.callers, self._res, self._fams):
             d.default_factory = None            # ya construidos: leer una clave que falta no la crea
+
+    def update(self, caps: dict, touched=()) -> bool:
+        """Pasa el grafo a `caps` (la generación siguiente del mismo repo) re-resolviendo solo
+        los archivos con cápsulas nuevas, quitadas o en `touched` (ids que link_http_edges mutó
+        en sitio) y los que los consultaron al resolver (`_PyScope.deps`). Queda idéntico a
+        `GraphQuery(caps)`, orden de cada lista incluido; si cambian los archivos, los módulos
+        o la jerarquía, o las cápsulas no van agrupadas por archivo, reconstruye entero.
+        Devuelve True si fue incremental. Muta este objeto: no usarlo a la vez desde otro hilo."""
+        old = self.caps
+        rank: dict[str, int] = {}          # archivo (ruta tal cual) → posición en `caps`
+        changed: set[str] = set()
+        last, grouped = None, True
+        for c in caps.values():
+            f = c.file_path
+            if f != last:
+                if f in rank:
+                    grouped = False
+                rank[f] = len(rank)
+                last = f
+            if old.get(c.id) is not c:
+                changed.add(f)
+        if len(old) != len(caps) or changed:
+            changed.update(c.file_path for i, c in old.items() if i not in caps)
+        for i in touched:
+            if i in caps:
+                changed.add(caps[i].file_path)
+        if not changed:
+            self.caps, self.delta = caps, (set(), set(), set())
+            return True
+        prev = self._scope
+        norm = {f: _norm(f) for f in changed | rank.keys()}
+        hit = {norm[f] for f in changed}
+        # un archivo que desaparece de `caps` no tiene sitio en el orden: entero (raro)
+        scope = (_PyScope.derive(prev, hit, (c for c in caps.values() if c.file_path in changed))
+                 if grouped and changed <= rank.keys() else None)
+        if scope is None:
+            self.__init__(caps)
+            return False
+        redo = set(hit)
+        for h, ds in prev.deps.items():
+            if not ds.isdisjoint(hit):
+                redo.add(h)
+        raw = {f for f, n in norm.items() if n in redo}
+        scope.deps = {h: ds for h, ds in prev.deps.items() if h not in redo}
+        # lo resuelto por los demás archivos no cambia: su memo vale (sus destinos son sus
+        # mismas cápsulas o las de archivos que no se tocaron)
+        scope._memo = {h: m for h, m in prev._memo.items() if h not in redo}
+        old_r = [c for c in old.values() if c.file_path in raw]
+        new_r = [c for c in caps.values() if c.file_path in raw]
+        # Lo que aportaban esos archivos (con el ámbito viejo) y lo que aportan ahora: las
+        # claves a tocar son la unión, y en cada una se quitan sus entradas y se ponen las nuevas.
+        gone_n, gone_c, gone_r = defaultdict(list), defaultdict(list), defaultdict(list)
+        _index_names(old_r, gone_n)
+        _index_calls(old_r, prev, gone_c, gone_r, {})
+        add_n, add_c, add_r, add_q = defaultdict(list), defaultdict(list), defaultdict(list), {}
+        _index_names(new_r, add_n)
+        _index_calls(new_r, scope, add_c, add_r, add_q)
+        # Cada lista va ordenada por archivo (el orden de `caps`) y un archivo ocupa un tramo
+        # seguido: se quita el tramo viejo y se pone el nuevo en su sitio, con bisect.
+        key = lambda c: rank[c.file_path]
+        file_of = lambda c: c.file_path
+        for table, gone, add in ((self.by_name, gone_n, add_n), (self.callers, gone_c, add_c),
+                                 (self._res, gone_r, add_r)):
+            for k in gone.keys() | add.keys():
+                lst = table.get(k)
+                if lst is None:
+                    lst = table[k] = []
+                # el tramo entero del archivo, no una entrada por llamada vieja: una cápsula de
+                # `touched` ya trae en `calls` la arista nueva y contaría de más
+                for f in dict.fromkeys(map(file_of, gone.get(k, ()))):
+                    r = rank[f]
+                    del lst[bisect_left(lst, r, key=key):bisect_right(lst, r, key=key)]
+                for f, grp in groupby(add.get(k, ()), file_of):
+                    lo = bisect_left(lst, rank[f], key=key)
+                    lst[lo:lo] = grp
+                if not lst:
+                    del table[k]
+        for c in old_r:
+            self._qref.pop(c.id, None)
+        self._qref.update(add_q)
+        for k in gone_n.keys() | add_n.keys():
+            was = {_family(c) for c in gone_n.get(k, ()) if self._is_def(c)}
+            now = {_family(c) for c in add_n.get(k, ()) if self._is_def(c)}
+            if was <= now:                 # no se va ninguna familia: basta con sumar
+                if now:
+                    self._fams.setdefault(k, set()).update(now)
+                continue
+            fams = {_family(c) for c in self.by_name.get(k, ()) if self._is_def(c)}
+            if fams:
+                self._fams[k] = fams
+            else:
+                self._fams.pop(k, None)
+        self.caps, self._scope, self._resolved, self._targets = caps, scope, {}, {}
+        self.delta = ({c.id for c in old_r} | {c.id for c in new_r}, redo,
+                      {k for k in gone_n.keys() | add_n.keys()
+                       if _defsig(gone_n.get(k, ())) != _defsig(add_n.get(k, ()))})
+        return True
 
     # ---- helpers ----
     def _cite(self, c) -> Cite:
@@ -637,6 +942,11 @@ class GraphQuery:
         memo = self._resolved.get(name)
         if memo is not None:
             return memo
+        path, sym = _split_file(name)
+        if path:
+            out = [c for c in self._resolve(sym) if _in_file(c, path)]
+            self._resolved[name] = out
+            return out
         hits = self.by_name.get(name) or self.by_name.get(_bare(name))
         if not hits:
             return []                        # nombre externo: barato y son la mayoría
@@ -665,12 +975,12 @@ class GraphQuery:
         callers = self.callers.get(name) or self.callers.get(_bare(name)) or []
         return [c for c in callers if self._edge_ok(c, name)] + self._res.get(_bare(name), [])
 
-    def _split(self, c, forms, calls) -> tuple[list, Iterable]:
+    def _split(self, c, forms, calls, loose: list | None = None) -> tuple[list, Iterable]:
         """(nombres que van por nombre, defs resueltas) de las llamadas de `c`. Los nombres
         de `calls` sin forma (refs que añaden refgraph/boundary) van por nombre."""
         by_name = calls[(c.properties or {}).get("n_calls", len(calls)):]
         resolved = {}
-        self._scope.resolve(c, forms, by_name, resolved)
+        self._scope.resolve(c, forms, by_name, resolved, loose)
         return by_name, resolved.values()
 
     def _callees_of(self, c) -> list[tuple[str, list]]:
@@ -690,7 +1000,8 @@ class GraphQuery:
         hits = self._resolve(name)
         defs = [c for c in hits if not _is_import(c)]
         # `Clase.método`: solo esa clase si existe (como defs_named en who_calls/impact)
-        defs = [c for c in defs if _qual(c) == name] or defs
+        sym = _split_file(name)[1]
+        defs = [c for c in defs if _qual(c) == sym] or defs
         cites =[replace(self._cite(c), name=(c.properties or {}).get("qualified") or c.name,
                          sig=" ".join((c.signature or "").split())[:160])
                  for c in (sorted(defs, key=_is_aux_path) if defs else hits)]
@@ -740,16 +1051,31 @@ class GraphQuery:
         """Callers de UNA definición (no de todas sus homónimas): los que la resuelven a
         ella y los que no se resuelven. Como incomingCalls de LSP, que parte de un ítem."""
         name, out, fam = _bare(d.name), [], _family(d)
+        named = {c.id for c in self.callers.get(d.name) or self.callers.get(name) or ()}
         for c in {c.id: c for c in self._callers_of(d.name)}.values():
             cf = _family(c)
             # otro lenguaje que tiene su propio homónimo: solo vale la arista HTTP explícita
             if fam and cf and cf != fam and name not in _xlang_targets(c):
                 continue
-            forms = [f for f in (c.properties or {}).get("call_forms") or () if f[0] == name]
-            # sin forma con ese nombre: arista de refgraph/boundary, se queda
-            if not forms or any(self.hits_def(c, f, d) for f in forms):
+            allf = (c.properties or {}).get("call_forms") or ()
+            forms = [f for f in allf if f[0] == name]
+            if (any(self.hits_def(c, f, d) for f in forms)
+                    # sin forma con ese nombre: arista de refgraph/boundary (llega por nombre)
+                    or (not forms and c.id in named)
+                    # ref cualificada de refgraph (`ruta.py:nombre`): solo la def de ese archivo
+                    or any(_split_file(q)[1] == name and _in_file(d, _split_file(q)[0])
+                           for q in self._qref.get(c.id, ()))
+                    # alias resuelto (`import run as other`): solo si va a ESTA def
+                    or any(self._goes_to(c, f, d) for f in allf if f[0] != name)):
                 out.append(c)
         return out
+
+    def _goes_to(self, caller, form, d) -> bool:
+        """¿La resolución llega a `d`? Mira los destinos aunque además quede algo por nombre
+        (un origen sabido y otro no): con un alias, por nombre nunca se llegaría a `d`."""
+        resolved = {}
+        self._scope.resolve(caller, [form], [], resolved)
+        return d.id in resolved
 
     def callees(self, name: str, limit: int = 50) -> Proof:
         targets = self._resolve(name)
@@ -770,7 +1096,8 @@ class GraphQuery:
     def defs_named(self, name: str) -> list:
         """Definiciones de `name`; con `Clase.método`, solo las de esa clase si existen."""
         defs = [c for c in self._resolve(name) if self._is_def(c)]
-        return [c for c in defs if _qual(c) == name] or defs
+        sym = _split_file(name)[1]
+        return [c for c in defs if _qual(c) == sym] or defs
 
     def nodes_named(self, name: str) -> list:
         """Extremos de trace: las defs, o si no hay, lo que no sea un import (cápsulas sin
@@ -810,17 +1137,44 @@ class GraphQuery:
             notes.append(TYPE_NOTE)
         return Proof("impact", name, cites, note=" · ".join(notes))
 
-    def _hops(self, c) -> list[tuple]:
+    def _hops(self, c, strict: bool = False) -> list[tuple]:
         """(def destino, exacta, nº de defs posibles) por llamada de `c`: las resueltas van a
-        su def; las demás, a todas las defs con ese nombre (no se quita una arista incierta)."""
+        su def; las demás, a todas las defs con ese nombre (no se quita una arista incierta).
+
+        `strict`: `x.f()` con `x` desconocido solo va a métodos `f` o a funciones `f` de un
+        módulo que el archivo de `c` importa; una función suelta de otro módulo no puede ser
+        un atributo de `x` (sobre leo-code, cobertura de más 80→53 contra coverage.py)."""
+        resolved, groups = self._hop_groups(c, strict)
+        out = [(d, True, 1) for d in resolved]
+        for ts in groups:
+            out += [(t, False, len(ts)) for t in ts]
+        return out
+
+    def _hop_groups(self, c, strict: bool = False) -> tuple:
+        """Lo que aplana `_hops`: (defs resueltas, [defs posibles de cada llamada sin
+        resolver]). test_closure solo quiere los destinos: las tuplas eran ~1 M en django."""
         calls = getattr(c, "calls", None) or []
         forms = (c.properties or {}).get("call_forms")
-        by_name, resolved = (calls, ()) if forms is None else self._split(c, forms, calls)
-        out = [(d, True, 1) for d in resolved]
-        for n in dict.fromkeys(by_name):
-            if self._edge_ok(c, n):
-                ts = [t for t in self._resolve(n) if not _is_import(t) and t.type != "type_def"]
-                out += [(t, False, len(ts)) for t in ts]
+        loose = [] if strict and forms is not None else None
+        by_name, resolved = (calls, ()) if forms is None else self._split(c, forms, calls, loose)
+        names = dict.fromkeys(by_name)
+        groups = [self._call_targets(n) for n in names if self._edge_ok(c, n)]
+        if loose:
+            mods = self._scope.imported_files(c)
+            for n in dict.fromkeys(loose):
+                if n in names or not self._edge_ok(c, n):
+                    continue
+                groups.append([t for t in self._call_targets(n) if t.type == "method"
+                               or "class" in (t.properties or {}) or _norm(t.file_path) in mods])
+        return resolved, groups
+
+    def _call_targets(self, name: str) -> list:
+        """Defs a las que puede ir una llamada por nombre: sin imports ni tipos. Lista compartida."""
+        out = self._targets.get(name)
+        if out is None:
+            r = self._resolve(name)
+            out = [t for t in r if not _is_import(t) and t.type != "type_def"]
+            self._targets[name] = r if len(out) == len(r) else out   # casi siempre la misma: sin copia
         return out
 
     def ctor_hops(self, c) -> list[tuple] | None:

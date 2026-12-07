@@ -11,8 +11,8 @@ Checks:
   (c) BLAST RADIUS COMPLETO: romper un símbolo de verdad → todos los tests que fallan
       ⊆ lo que el guardián predijo (mutation testing real).
   (d) LATENCIA: cualquier query estructural <50ms a escala.
-  (e) PRESUPUESTO POST-EDICIÓN: reconstruir el grafo tras una edición ≤20 µs/símbolo
-      y sin escribir el índice dentro de la llamada al tool.
+  (e) PRESUPUESTO POST-EDICIÓN: reconstruir el grafo ≤24 µs/símbolo en frío; tras
+      re-parsear un archivo con GraphQuery.update ≤6 y ≤0,35 del frío; sin escribir el índice dentro de la llamada al tool.
   (f) RAM: pico del proceso en el camino del producto (arranque en frío y en caliente +
       get_context) ≤ 500 MB, lo que tiene libre cualquier portátil de desarrollador.
 
@@ -20,11 +20,13 @@ Uso:  python benchmark/audit_formal.py [repo1 repo2 ...]
       (repos extra para (a)/(d) a escala; por defecto el propio leo-code)
 """
 
+import gc
 import os
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -134,11 +136,13 @@ def check_e(repos):
     real (medido: 15 s a 300k símbolos antes de acotarlo, 1,4 s después).
 
     Dos cosas que no pueden volver a romperse:
-      1. la reconstrucción (filtro por repo + frontera HTTP + índices) ≤ 20 µs/símbolo;
+      1. la reconstrucción (filtro por repo + frontera HTTP + índices) ≤ 24 µs/símbolo;
       2. la escritura del índice NO ocurre dentro de la llamada (reescribir el .json.gz
          completo son ~9 s a 300k símbolos).
-    El presupuesto lleva 4× de aire sobre lo medido: es una red contra regresiones de
-    complejidad, no un benchmark de la máquina.
+    Es una red contra regresiones de complejidad, no un benchmark de la máquina. El margen
+    ya no es 4×: medido en CI 19,8 µs (17/11) tras la frontera HTTP de 7c025b6. Con 20 de
+    base fallaba por ruido (18/11: 18,5-20,6 µs en CI con el mismo código): 24 deja ~20 %
+    sobre lo medido y una regresión de complejidad sigue saltando de largo.
     """
     from leo_code import engine
     from leo_code.core.boundary import link_http_edges
@@ -150,11 +154,30 @@ def check_e(repos):
     idx.build(repo, languages=["python", "typescript", "javascript"], verbose=False)
     n = len(idx.get_capsules())
 
+    # Sin esto, una pasada completa del GC cae o no dentro del tramo según la basura que
+    # dejó lo anterior: ordenar las cápsulas (74k tuplas temporales) subió django de 19,8
+    # a 26,1 µs en CI sin añadir trabajo (con colecta previa, 14,3 vs 15,0 µs: igual).
+    gc.collect()
     t0 = time.perf_counter()
     caps = {c.id: c for c in engine._repo_caps(idx, os.path.abspath(repo))}
     link_http_edges(caps)
-    GraphQuery(caps)
+    gq = GraphQuery(caps)
     per_symbol = (time.perf_counter() - t0) / max(n, 1) * 1e6
+
+    # (e2) Lo que paga de verdad cada edición: rehacer el grafo tras re-parsear UN archivo
+    # (el de más símbolos) como lo hace `mcp_server._repo_graph`: sync sustituye sus
+    # cápsulas por objetos nuevos, el escaneo HTTP de las demás se reutiliza y
+    # `GraphQuery.update` re-resuelve solo lo afectado.
+    by_file = Counter(c.file_path for c in idx.get_capsules().values())
+    edited = max(sorted(by_file), key=by_file.__getitem__)
+    idx.sync(repo, since_mtime=float("inf"), paths={edited})
+    gc.collect()
+    t0 = time.perf_counter()
+    caps = {c.id: c for c in engine._repo_caps(idx, os.path.abspath(repo))}
+    touched: set = set()
+    link_http_edges(caps, touched)
+    incremental = gq.update(caps, touched)
+    per_edit = (time.perf_counter() - t0) / max(n, 1) * 1e6
 
     # (2) el índice no se escribe dentro de la llamada
     engine._indexer = idx
@@ -171,10 +194,18 @@ def check_e(repos):
     # cachés frías) dominan y el µs/símbolo sale alto sin que nada vaya mal. Medido:
     # 19 µs/símbolo con 2,5k símbolos y 4,5 µs con 300k. Lo que el gate persigue es una
     # regresión de COMPLEJIDAD, así que el límite lleva un término fijo.
-    budget = 20 + 40_000 / max(n, 1)
-    ok = per_symbol <= budget and not inline_write
+    budget = 24 + 40_000 / max(n, 1)
+    # (e2): 1,4-1,5 µs en local con update (antes, GraphQuery desde cero: 7,0-7,8). El
+    # límite absoluto solo frena desastres; lo que caza perder la caché HTTP (~+6 µs) es la
+    # proporción con la reconstrucción en frío del MISMO proceso, que no depende de la
+    # máquina: 0,10-0,11 (django, 18/11). Perder update lo caza `incremental`.
+    budget_edit = 6 + 40_000 / max(n, 1)
+    ratio = per_edit / max(per_symbol, 1e-9)
+    ok = (per_symbol <= budget and per_edit <= budget_edit and ratio <= 0.35
+          and incremental and not inline_write)
     return ok, (f"{Path(repo).name}, {n:,} símbolos: reconstrucción "
-                f"{per_symbol:.1f} µs/símbolo (<{budget:.1f}) · índice escrito dentro de la "
+                f"{per_symbol:.1f} µs/símbolo (<{budget:.1f}) · tras editar 1 archivo "
+                f"{per_edit:.1f} (<{budget_edit:.1f}; {ratio:.2f} del frío, <0,35; incremental: {'sí' if incremental else 'NO ❌'}) · índice escrito dentro de la "
                 f"llamada: {'SÍ ❌' if inline_write else 'no'}")
 
 
@@ -246,6 +277,11 @@ def check_f(repos):
 
 
 def main(extra):
+    # `--only b,c`: solo esos chequeos. CI reparte la auditoría en jobs paralelos, cada uno
+    # en su máquina (los de tiempo y RAM, d/e/f, sin nada más corriendo al lado).
+    only = None
+    if extra[:1] == ["--only"]:
+        only, extra = set(extra[1].split(",")), extra[2:]
     repos = _repos(extra)
     print("=" * 72)
     print("AUDITORÍA FORMAL — leo correcto vs oráculos independientes (exit 0 solo al 100%)")
@@ -262,6 +298,11 @@ def main(extra):
         ("(f) RAM: pico del camino del producto en frío y en caliente ≤500 MB",
          lambda: check_f(repos)),
     ]
+    if only is not None:
+        checks = [(label, fn) for label, fn in checks if label[1:label.index(")")] in only]
+        if not checks:
+            print(f"--only {sorted(only)}: ningún chequeo con ese nombre (a, a-ts, b…f)")
+            return 2
     results = []
     for label, fn in checks:
         try:

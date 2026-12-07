@@ -95,6 +95,55 @@ def test_init_repoint_keeps_the_users_own_keys(tmp_path, monkeypatch):
     assert entry == {"command": "uvx", "args": PINNED[1:], "env": {"LEO_SEMANTIC": "1"}}
 
 
+def test_init_leaves_a_remote_entry_alone(tmp_path, monkeypatch, capsys):
+    """Fusionar `command` en una entrada http/sse no la cambia: Claude Code la sigue leyendo
+    como remota (probado con `claude mcp get`). Decir "Updated" sería mentir."""
+    import json
+    for client, rel, old in [
+        ("claude", ".mcp.json", {"type": "http", "url": "http://localhost:8000/mcp"}),
+        ("cursor", ".cursor/mcp.json", {"url": "http://localhost:8000/sse"}),
+        ("opencode", "opencode.json", {"type": "remote", "url": "http://h/mcp", "enabled": True}),
+    ]:
+        key = "mcp" if client == "opencode" else "mcpServers"
+        cfg = tmp_path / client / rel
+        cfg.parent.mkdir(parents=True)
+        text = json.dumps({key: {"leo-mcp": old}})
+        cfg.write_text(text, encoding="utf-8")
+        assert _init(tmp_path / client, client, monkeypatch, PINNED) == 0
+        assert cfg.read_text(encoding="utf-8") == text, client
+        assert "remote server" in capsys.readouterr().out
+
+
+def test_init_refuses_configs_of_the_wrong_shape(tmp_path, monkeypatch, capsys):
+    """Antes: AttributeError con traza y nada escrito. Ahora: aviso, exit 1, archivo intacto."""
+    cfg = tmp_path / ".mcp.json"
+    for text in ("[]", '{"mcpServers": null}', '{"mcpServers": []}'):
+        cfg.write_text(text, encoding="utf-8")
+        assert _init(tmp_path, "claude", monkeypatch, PINNED) == 1
+        assert cfg.read_text(encoding="utf-8") == text
+        assert "not touching it" in capsys.readouterr().err
+
+
+def test_init_reads_a_bom_and_keeps_non_ascii_text(tmp_path, monkeypatch):
+    import json
+    cfg = tmp_path / ".mcp.json"
+    cfg.write_text('﻿{"mcpServers": {"otro": {"command": "z", "env": {"N": "año"}}}}',
+                   encoding="utf-8")
+    assert _init(tmp_path, "claude", monkeypatch, PINNED) == 0
+    text = cfg.read_text(encoding="utf-8")
+    assert "año" in text and "\\u00f1" not in text
+    assert set(json.loads(text)["mcpServers"]) == {"otro", "leo-mcp"}
+
+
+def test_install_hook_refuses_hooks_of_the_wrong_shape(tmp_path, capsys):
+    target = tmp_path / "settings.json"
+    for text in ('{"hooks": []}', '{"hooks": {"PreToolUse": {}}}', '"x"'):
+        target.write_text(text, encoding="utf-8")
+        assert cli._install_hook(target, "PreToolUse", "Edit|Write", "leo_code.guard_hook") == 1
+        assert target.read_text(encoding="utf-8") == text
+        assert "not touching it" in capsys.readouterr().err
+
+
 # ---- ¿corre leo-mcp desde la caché de uv? ----
 
 def test_ephemeral_under_uv_cache_dir_even_without_archive_bucket(monkeypatch, tmp_path):
@@ -102,6 +151,19 @@ def test_ephemeral_under_uv_cache_dir_even_without_archive_bucket(monkeypatch, t
     monkeypatch.setattr(cli, "_uv_cache_dir", lambda: str(tmp_path / "cache"))
     assert cli._ephemeral(str(tmp_path / "cache" / "otro-bucket" / "x" / "python.exe"))
     assert not cli._ephemeral(str(tmp_path / "proj" / ".venv" / "Scripts" / "python.exe"))
+
+
+def test_ephemeral_inside_a_tagged_cache_like_pipx_run(monkeypatch, tmp_path):
+    """`pipx run` (backend pip, el de por defecto sin uv) crea el entorno en
+    `<PIPX_HOME>/.cache/<hash>` y lo borra a los 14 días; antes init escribía ahí el MCP y
+    el hook (reproducido con pipx 1.18). La raíz lleva CACHEDIR.TAG; `pipx install` no."""
+    monkeypatch.setattr(cli, "_uv_cache_dir", lambda: None)
+    home = tmp_path / "pipx"
+    (home / ".cache" / "e039a7fa317b8c5" / "Scripts").mkdir(parents=True)
+    (home / ".cache" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    (home / "venvs" / "leo-mcp" / "Scripts").mkdir(parents=True)
+    assert cli._ephemeral(str(home / ".cache" / "e039a7fa317b8c5" / "Scripts" / "python.exe"))
+    assert not cli._ephemeral(str(home / "venvs" / "leo-mcp" / "Scripts" / "python.exe"))
 
 
 def test_ephemeral_falls_back_to_the_archive_bucket(monkeypatch):
@@ -128,3 +190,21 @@ def test_uv_cache_dir_asks_the_uv_that_launched_us(monkeypatch, tmp_path):
     monkeypatch.delenv("UV")
     assert cli._uv_cache_dir() is None, "sin UV no nos lanzó uv: no adivinar"
     cli._uv_cache_dir.cache_clear()
+
+
+def test_uv_tool_install_is_not_ephemeral_but_its_cached_envs_are(monkeypatch, tmp_path):
+    """uv escribe CACHEDIR.TAG también en la raíz de cada venv y tool permanente: sin
+    distinguirlos, `uv tool install leo-mcp` + `init` se quedaba sin hooks."""
+    monkeypatch.setattr(cli, "_uv_cache_dir", lambda: None)
+    tag = "Signature: 8a477f597d28d172789f06886806bc55\n"
+
+    def venv(root):
+        (root / "Scripts").mkdir(parents=True)
+        (root / "pyvenv.cfg").write_text("home = x\n")
+        (root / "CACHEDIR.TAG").write_text(tag)
+        return str(root / "Scripts" / "python.exe")
+
+    assert not cli._ephemeral(venv(tmp_path / "tools" / "leo-mcp"))
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache" / "CACHEDIR.TAG").write_text(tag)
+    assert cli._ephemeral(venv(tmp_path / "cache" / "environments-v2" / "abc"))

@@ -281,6 +281,34 @@ def test_context_leads_with_code_and_matches_short_acronyms(fresh_engine, tmp_pa
     assert not body.lstrip().startswith(("[pdf_factory", "[cv_morpher.__header__"))
 
 
+def test_short_words_are_whole_words_not_pieces_of_longer_ones(fresh_engine, tmp_path):
+    # Medido en django: «settings» se troceaba en «set», «where»/«are» en «re» y «model» en
+    # «mod»; como sigla que señala un solo archivo, set_option.py, contains_re_named_group.py
+    # y test_mod.py entraban con prioridad máxima. «is» e «in» son palabras funcionales.
+    repo = tmp_path / "app"
+    _write(repo / "registry.py", "def register_model(model, settings):\n    return model\n")
+    for path, fn in (("set_option.py", "set_option"), ("contains_re_named_group.py", "named_group"),
+                     ("test_mod.py", "modulo"), ("is_active.py", "active_flag"),
+                     ("warning_in_include.py", "include_warning")):
+        _write(repo / path, f"def {fn}():\n    return 1\n")
+    out = mcp_server._get_context({"query": "where is the model registered in settings",
+                                   "repo_path": str(repo)})
+    assert "register_model" in out
+    for noise in ("set_option", "named_group", "modulo", "active_flag", "include_warning"):
+        assert noise not in out, noise
+
+
+def test_short_word_written_as_part_of_an_identifier_still_counts(fresh_engine, tmp_path):
+    repo = tmp_path / "app"
+    # «cv_tools»: «cv» es una parte entera del identificador (separada por «_»), no un trozo
+    _write(repo / "cv_morpher.py", "class Morpher:\n    def generate(self):\n        return 1\n")
+    _write(repo / "other.py", "def generate_report():\n    return 2\n")
+    out = mcp_server._get_context({"query": "how does cv_tools produce the report", "repo_path": str(repo)})
+    body = out.split("[sources")[0]
+    assert "Morpher" in body
+    assert "generate_report" not in body or body.index("Morpher") < body.index("generate_report")
+
+
 def test_index_cache_is_invalidated_when_the_parser_changes(fresh_engine, fullstack, monkeypatch):
     repo = str(fullstack)
     engine.ensure_structural(repo)
@@ -339,6 +367,9 @@ def test_codex_snippet_is_valid_toml(capsys, tmp_path):
     assert srv["command"]
     # installed binary (command = .../leo-mcp) or uvx from the repo (args end in leo-mcp)
     assert "leo-mcp" in " ".join([srv["command"], *srv["args"]])
+    # Codex corta el arranque a 10 s según su doc (30 s en su código actual); uvx en frío
+    # tarda 9,6-10,8 s en llegar a `initialize` (medido 19/11 con caché vacía).
+    assert srv["startup_timeout_sec"] >= 30
 
 
 def test_python_and_npm_versions_match():
@@ -375,9 +406,12 @@ def test_guard_reuses_guardian_until_index_changes(fresh_engine, fullstack, monk
     args = {"op": "guard", "symbol": "get_session", "repo_path": str(fullstack)}
     first = mcp_server._graph(args)
     assert mcp_server._graph(args) == first and len(built) == 1
+    # índice nuevo: el guardián pasa a él con Guardian.update, no se construye otro (4b)
+    g = mcp_server._guard_cache[str(fullstack)][1]
     engine._generation[str(fullstack)] = engine.generation(str(fullstack)) + 1
-    mcp_server._graph(args)
-    assert len(built) == 2
+    assert mcp_server._graph(args) == first and len(built) == 1
+    caps, _ = mcp_server._repo_graph(str(fullstack))
+    assert mcp_server._guard_cache[str(fullstack)] == (caps, g)
 
 
 def test_guardian_viejo_se_suelta_antes_de_construir_el_nuevo(monkeypatch):
@@ -388,3 +422,55 @@ def test_guardian_viejo_se_suelta_antes_de_construir_el_nuevo(monkeypatch):
     monkeypatch.setattr(M, "Guardian", lambda caps, *a: vivos.append("r" in M._guard_cache) or object())
     M._guardian("r", {"nuevo": 1})
     assert vivos == [False]
+
+
+def _three_mains(tmp_path):
+    """a.py y b.py definen `main`; a.run llama a la suya, c.go a la de b (importada)."""
+    _write(tmp_path / "svc" / "a.py", "def main():\n    return 1\ndef run():\n    main()\n")
+    _write(tmp_path / "svc" / "b.py", "def main():\n    return 2\n")
+    return _write(tmp_path / "svc" / "c.py", "from b import main\ndef go():\n    main()\n").parent
+
+
+def test_who_calls_file_qualified_lists_only_callers_of_that_file(fresh_engine, tmp_path):
+    """Funciones de módulo homónimas: `archivo.py:nombre` acota a una def, como `Clase.método`."""
+    repo = _three_mains(tmp_path)
+    out = mcp_server._graph({"op": "who_calls", "symbol": "b.py:main", "repo_path": str(repo)})
+    assert "go (function) @ c.py:2 → calls at :3" in out
+    assert "run (function)" not in out
+    assert "definitions named" not in out
+
+
+def test_who_calls_homonym_functions_suggest_file_qualifier(fresh_engine, tmp_path):
+    repo = _three_mains(tmp_path)
+    out = mcp_server._graph({"op": "who_calls", "symbol": "main", "repo_path": str(repo)})
+    assert 'Narrow with symbol="a.py:main".' in out
+
+
+def test_impact_and_where_accept_file_qualifier(fresh_engine, tmp_path):
+    repo = _three_mains(tmp_path)
+    imp = mcp_server._graph({"op": "impact", "symbol": "a.py:main", "repo_path": str(repo)})
+    assert "run" in imp and "go" not in imp
+    where = mcp_server._graph({"op": "where", "symbol": "b.py:main", "repo_path": str(repo)})
+    assert "b.py:1" in where and "a.py:1" not in where
+
+
+def test_file_qualifier_matches_path_suffix_not_substring(fresh_engine, tmp_path):
+    """`b.py:main` no es `sub/ab.py:main`: se casa por segmentos de ruta completos."""
+    _write(tmp_path / "svc" / "sub" / "ab.py", "def main():\n    return 3\n")
+    repo = _three_mains(tmp_path)
+    where = mcp_server._graph({"op": "where", "symbol": "b.py:main", "repo_path": str(repo)})
+    assert "b.py:1" in where and "ab.py" not in where
+
+
+def test_aliased_import_counts_only_for_the_def_it_resolves_to(fresh_engine, tmp_path):
+    """`from b import run as other; other()` va a b.run: no es caller de a.run (antes salía
+    como caller de TODAS las `run`, porque no tiene forma de llamada llamada `run`)."""
+    _write(tmp_path / "svc" / "a.py", "def run():\n    return 1\n")
+    _write(tmp_path / "svc" / "b.py", "def run():\n    return 2\n")
+    repo = _write(tmp_path / "svc" / "c.py", "from b import run as other\ndef go():\n    other()\n").parent
+    a = mcp_server._graph({"op": "who_calls", "symbol": "a.py:run", "repo_path": str(repo)})
+    b = mcp_server._graph({"op": "who_calls", "symbol": "b.py:run", "repo_path": str(repo)})
+    assert "go (function)" not in a
+    assert "go (function) @ c.py:2" in b
+    imp = mcp_server._graph({"op": "impact", "symbol": "a.py:run", "repo_path": str(repo)})
+    assert "go" not in imp

@@ -196,3 +196,77 @@ def test_clase_con_base_de_fuera_sigue_cubriendo_por_la_clase(tmp_path):
         "test_a.py": "from a import Svc\n\ndef test_svc():\n    assert Svc()\n",
     })
     assert Guardian(caps).is_covered("helper")
+
+
+def test_receptor_desconocido_solo_cubre_metodos_y_modulos_importados(tmp_path):
+    # `obj.run()` con `obj` de tipo desconocido: por nombre cubría TODAS las `run`, también
+    # funciones sueltas de módulos que el test ni importa (medido: `hook.main()` → 9 `main`).
+    # Un atributo así solo puede ser un método o una función de un módulo importado.
+    caps = _repo_caps(tmp_path, {
+        "a.py": "def run():\n    return 1\n",
+        "b.py": "class Worker:\n    def run(self):\n        return 2\n",
+        "c.py": "def go():\n    return 3\n",
+        "test_x.py": "import c\n\ndef test_x(obj):\n    obj.run()\n    obj.go()\n",
+    })
+    g = Guardian(caps)
+    runs = {c.file_path.replace("\\", "/").rsplit("/", 1)[-1]: c
+            for c in g.caps.values() if c.name == "run"}
+    assert g.is_covered(runs["b.py"]), "método: puede ser el de obj"
+    assert not g.is_covered(runs["a.py"]), "función suelta de un módulo no importado"
+    assert g.is_covered("go"), "función de un módulo importado: `obj` puede ser ese módulo"
+
+
+def test_receptor_desconocido_y_llamada_suelta_sigue_por_nombre(tmp_path):
+    # Si el nombre también se llama sin receptor y sin enlace, sigue por nombre: no se quita
+    # una arista que la forma no descarta.
+    caps = _repo_caps(tmp_path, {
+        "a.py": "def run():\n    return 1\n",
+        "test_x.py": "def test_x(obj):\n    obj.run()\n    run()\n",
+    })
+    assert Guardian(caps).is_covered("run")
+
+
+def test_referencia_a_nombre_repetido_importado_va_a_su_archivo(tmp_path):
+    # `TestClient(app)` con varios `app` en el repo: refgraph descartaba la referencia (solo
+    # unía nombres únicos) y lo que `app` usa salía sin test. Como PyCG y pyan (#88): si el
+    # archivo importa el nombre, la referencia va a la def de ESE módulo, no a las homónimas.
+    caps = _repo_caps(tmp_path, {
+        "a.py": "def handler():\n    return 1\n\napp = {'h': handler}\n",
+        "b.py": "def other():\n    return 2\n\napp = {'o': other}\n",
+        "test_x.py": "from a import app\n\ndef test_x():\n    assert app\n",
+    })
+    g = Guardian(caps)
+    assert g.is_covered("handler"), "test → a.py:app → handler"
+    assert not g.is_covered("other"), "b.py:app es otra def: no la toca el test"
+    apps = {c.file_path.replace("\\", "/").rsplit("/", 1)[-1]: c
+            for c in g.caps.values() if c.name == "app"}
+    callers = lambda d: {c.name for c in g.gq.callers_of_def(d)}
+    assert "test_x" in callers(apps["a.py"]) and "test_x" not in callers(apps["b.py"])
+
+
+def test_referencia_a_nombre_repetido_sin_import_se_descarta(tmp_path):
+    # Sin import ni def en el archivo no se sabe a cuál va: se descarta, como hasta ahora.
+    caps = _repo_caps(tmp_path, {
+        "a.py": "def handler():\n    return 1\n\napp = {'h': handler}\n",
+        "b.py": "def other():\n    return 2\n\napp = {'o': other}\n",
+        "test_x.py": "def test_x():\n    assert app\n",
+    })
+    g = Guardian(caps)
+    assert not g.is_covered("handler") and not g.is_covered("other")
+
+
+def test_test_path_is_classified_once_per_file(monkeypatch):
+    # django: 72k cápsulas en 2,4k archivos; calcular la ruta relativa por cápsula
+    # (pathlib.relative_to) era casi todo el coste de test_closure (18/11).
+    import leo_code.guard_hook as gh
+    from leo_code.core import guardian as G
+    seen = []
+    real = gh._is_test_path
+    monkeypatch.setattr(gh, "_is_test_path", lambda p: seen.append(p) or real(p))
+    G._test_file.cache_clear()
+    caps = {c.id: c for c in [_cap(f"f{i}", file="pkg/mod.py", line=i * 10) for i in range(50)]
+            + [_cap("helper", file="tests/x_test.py")]}
+    g = Guardian(caps, None)
+    g.test_closure()
+    assert len(seen) == 2
+    assert Guardian._is_test(caps["tests/x_test.py:helper"]) and not Guardian._is_test(caps["pkg/mod.py:f0"])
