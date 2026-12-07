@@ -114,3 +114,16 @@ def test_registro_a_nivel_de_modulo_cuenta_como_dependiente(tmp_path):
             deps = [(a.cite.name, a.cite.line) for a in g.review(fn).affected]
             assert any(n.endswith(".__header__") for n, _ in deps), (name, fn, deps)
             assert not any(n in ("_cleanup", "_on_term", "_late") for n, _ in deps), (name, fn, deps)
+
+
+def test_reference_to_name_imported_in_two_branches_marks_both(tmp_path):
+    from leo_code.core.graphquery import GraphQuery, _norm
+    caps = {}
+    files = {"util.py": "def run():\n    pass\n", "other.py": "def run():\n    pass\n",
+             "main.py": ("def main(x, reg):\n    if x:\n        from util import run\n        reg(run)\n"
+                         "    else:\n        from other import run\n        reg(run)\n")}
+    for name, src in files.items():
+        caps.update(_caps_from(tmp_path / name, src))
+    augment_refs(caps, GraphQuery(caps)._scope)
+    main = next(c for c in caps.values() if c.name == "main")
+    assert {f"{_norm(str(tmp_path / n))}:run" for n in ("util.py", "other.py")} <= set(main.calls)

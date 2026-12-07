@@ -367,16 +367,20 @@ class _PyScope:
                 external |= r == []
         return out or ([] if external else None)
 
-    def _bind_targets(self, b: list, here: str, depth: int = 0) -> list | None:
+    def _bind_targets(self, b: list | tuple, here: str, depth: int = 0) -> list | None:
         """Defs a las que apunta llamar un nombre importado."""
+        if type(b) is tuple:                # varios imports del nombre (ver `_by_name`)
+            return _union([self._bind_targets(x, here, depth) for x in b])
         _, mod, attr, level = b
         if not attr:
             return None                     # `import x` y luego `x()`: no es una def
         files = self._mod_files(mod, level, here)
         return files if not files else self._in_module(files, attr, depth)
 
-    def _bind_module(self, b: list, here: str) -> list | None:
+    def _bind_module(self, b: list | tuple, here: str) -> list | None:
         """Archivos del módulo al que apunta un nombre importado (`import a as X`, `from a import b`)."""
+        if type(b) is tuple:
+            return _union([self._bind_module(x, here) for x in b])
         _, mod, attr, level = b
         return self._mod_files(".".join(x for x in (mod, attr) if x), level, here)
 
@@ -577,7 +581,7 @@ class _PyScope:
         self._cur = cur
         props = caller.properties or {}
         lb = props.get("local_binds")
-        local = {b[0]: b for b in lb} if lb else {}
+        local = _by_name(lb) if lb else {}
         cls, me = props.get("class"), props.get("self_arg")
         lt = props.get("local_types") or _NONE
         pt = props.get("param_types") or _NONE
@@ -711,6 +715,30 @@ class _PyScope:
                                      for f in self._bind_module(b, here) or ()}
         lb = (caller.properties or {}).get("local_binds")
         return out | {f for b in lb for f in self._bind_module(b, here) or ()} if lb else out
+
+
+def _by_name(binds: list) -> dict:
+    """Imports de una función: nombre local → su enlace, o tupla de enlaces si el nombre se
+    importa de varios sitios (`if x: from a import f` / `else: from b import f`): cualquiera
+    puede ser el que corre."""
+    out = {}
+    for b in binds:
+        prev = out.setdefault(b[0], b)
+        if prev != b:
+            many = prev if type(prev) is tuple else (prev,)
+            out[b[0]] = many if b in many else many + (b,)
+    return out
+
+
+def _union(results: list) -> list | None:
+    """Suma de destinos de varios enlaces. Si alguno no se sabe (None), no se sabe: el grafo
+    une por nombre y no pierde aristas."""
+    if None in results:
+        return None
+    out = []
+    for r in results:
+        out += [x for x in r if x not in out]
+    return out
 
 
 def _is_import(c) -> bool:

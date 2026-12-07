@@ -176,22 +176,23 @@ class RefIndex:
         if scope is None or here not in scope.files:
             return set()
         lb = (c.properties or {}).get("local_binds")
-        local = {b[0]: b for b in lb} if lb else {}
+        local: dict[str, list] = {}
+        for b in lb or ():                  # puede haber varios imports del mismo nombre
+            local.setdefault(b[0], []).append(b)
         binds = self.binds.get(here) or {}
         out = set()
         for nm in names:
             if self.counts.get(nm, 0) < 2:
                 continue
-            b = local.get(nm) or binds.get(nm)
-            if b is not None:
-                _, mod, attr, level = b
+            found = local.get(nm) or ([binds[nm]] if nm in binds else [])
+            for _, mod, attr, level in found:
                 # `import m` (sin attr) enlaza un módulo, no una def. `from m import x as y`:
                 # la def se llama x. ponytail: un `obj.y` también cuenta como uso de y.
                 files = (scope._mod_files(mod, level, here) or ()) if attr else ()
                 defs = self._defined_in(attr)
                 out.update(f"{f}:{attr}" for f in files if f in defs)
             # la cabecera son las sentencias de módulo: ahí `X = 1` es la def de X, no un uso
-            elif here in self._defined_in(nm) and c.type != "file_header":
+            if not found and here in self._defined_in(nm) and c.type != "file_header":
                 out.add(f"{here}:{nm}")
         return out
 

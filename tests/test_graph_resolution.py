@@ -221,3 +221,50 @@ def test_trace_entra_en_el_init_al_construir_una_clase():
 def test_trace_no_inventa_caminos_por_los_metodos_de_la_clase():
     # `Svc()` no ejecuta `Svc.run`, que es el que llama a `other`
     assert not _graph(CTOR).trace("main", "other").found
+
+
+# Varios imports del mismo nombre dentro de una función (sympy `satisfiable`: cada rama
+# importa su `dpll_satisfiable`). Antes ganaba el último y el resto perdía su llamante.
+BOTH = {"p/util.py:run", "p/other.py:run"}
+THIRD = {"p/third.py": "def run():\n    pass\n"}        # homónima que nadie importa
+
+
+def _branches(first: str, second: str, call: str) -> str:
+    return f"def main(x):\n    if x:\n        {first}\n        {call}\n    else:\n        {second}\n        {call}\n"
+
+
+def test_same_name_imported_in_two_branches_reaches_both():
+    g = _graph({**TWO_RUNS, **THIRD, "p/main.py": _branches(
+        "from util import run", "from other import run", "run()")})
+    assert _callees(g, "main") == BOTH
+
+
+def test_same_module_alias_in_two_branches_reaches_both():
+    g = _graph({**TWO_RUNS, **THIRD, "p/main.py": _branches(
+        "import util as u", "import other as u", "u.run()")})
+    assert _callees(g, "main") == BOTH
+
+
+def test_same_alias_for_differently_named_defs_reaches_both():
+    # Unir por nombre no valdría: ninguna def se llama `go`
+    g = _graph({"p/util.py": "def one():\n    pass\n", "p/other.py": "def two():\n    pass\n",
+                "p/main.py": _branches("from util import one as go", "from other import two as go", "go()")})
+    assert _callees(g, "main") == {"p/util.py:one", "p/other.py:two"}
+
+
+def test_typed_local_from_two_imported_classes_reaches_both():
+    cls = "class C:\n    def run(self):\n        pass\n"
+    g = _graph({"p/util.py": cls, "p/other.py": cls, "p/main.py": _branches(
+        "from util import C", "from other import C", "c = C()\n        c.run()")})
+    assert {c.split(":")[0] for c in _callees(g, "main") if c.endswith("run")} == {"p/util.py", "p/other.py"}
+
+
+def test_unknown_origin_in_one_branch_falls_back_to_name():
+    g = _graph({**TWO_RUNS, **THIRD, "p/main.py": _branches(
+        "from util import run", "from util.missing import run", "run()")})
+    assert BOTH <= _callees(g, "main")
+
+
+def test_same_import_repeated_stays_precise():
+    g = _graph({**TWO_RUNS, "p/main.py": _branches("from util import run", "from util import run", "run()")})
+    assert _callees(g, "main") == {"p/util.py:run"}
