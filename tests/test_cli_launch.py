@@ -190,3 +190,21 @@ def test_uv_cache_dir_asks_the_uv_that_launched_us(monkeypatch, tmp_path):
     monkeypatch.delenv("UV")
     assert cli._uv_cache_dir() is None, "sin UV no nos lanzó uv: no adivinar"
     cli._uv_cache_dir.cache_clear()
+
+
+def test_uv_tool_install_is_not_ephemeral_but_its_cached_envs_are(monkeypatch, tmp_path):
+    """uv escribe CACHEDIR.TAG también en la raíz de cada venv y tool permanente: sin
+    distinguirlos, `uv tool install leo-mcp` + `init` se quedaba sin hooks."""
+    monkeypatch.setattr(cli, "_uv_cache_dir", lambda: None)
+    tag = "Signature: 8a477f597d28d172789f06886806bc55\n"
+
+    def venv(root):
+        (root / "Scripts").mkdir(parents=True)
+        (root / "pyvenv.cfg").write_text("home = x\n")
+        (root / "CACHEDIR.TAG").write_text(tag)
+        return str(root / "Scripts" / "python.exe")
+
+    assert not cli._ephemeral(venv(tmp_path / "tools" / "leo-mcp"))
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "cache" / "CACHEDIR.TAG").write_text(tag)
+    assert cli._ephemeral(venv(tmp_path / "cache" / "environments-v2" / "abc"))

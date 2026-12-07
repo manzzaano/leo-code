@@ -47,13 +47,15 @@ def _ephemeral(path: str) -> bool:
     `pipx run` a los 14 días de crearlos (`TEMP_VENV_EXPIRATION_THRESHOLD_DAYS`).
 
     Primero un `CACHEDIR.TAG` en una carpeta padre (estándar bford.info/cachedir: «esto es
-    caché»; lo escriben uv y pipx en la raíz de su caché, no en sus instalaciones de tools).
+    caché»; lo escriben uv y pipx en la raíz de su caché). La de la raíz de un venv
+    (`pyvenv.cfg`) no cuenta: uv la pone también en venvs y tools permanentes.
     Luego `uv cache dir`; si no, el bucket `archive-v*` donde uv crea esos entornos (no
     documentado), que cubre `uvx --no-cache`: ahí el entorno vive en un temporal sin etiqueta.
     """
     d = os.path.dirname(os.path.abspath(path))
     while True:
-        if os.path.isfile(os.path.join(d, "CACHEDIR.TAG")):
+        if (os.path.isfile(os.path.join(d, "CACHEDIR.TAG"))
+                and not os.path.isfile(os.path.join(d, "pyvenv.cfg"))):
             return True
         parent = os.path.dirname(d)
         if parent == d:
