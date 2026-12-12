@@ -20,6 +20,7 @@ import re
 import sys
 import threading
 from collections import Counter
+from pathlib import Path
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -110,10 +111,15 @@ def _relativize(text: str, repo: str) -> str:
 
 
 def _repo(args: dict) -> str:
-    """repo_path explícito > LEO_REPO > cwd del server (los clientes MCP lo lanzan en el proyecto)."""
+    """repo_path explícito > LEO_REPO > cwd del server, este solo si es un proyecto."""
     rp = (args.get("repo_path") or "").strip()
     if rp in ("", "."):
-        rp = os.getenv("LEO_REPO") or "."
+        rp = _default_repo()
+        if rp is None:
+            raise ValueError(
+                f"The server was started in {os.path.abspath('.')}, which is not inside a git "
+                "repository or a project folder (pyproject.toml, package.json...), so it is not "
+                "indexed. Pass repo_path with the repository root.")
     repo = os.path.abspath(rp)
     if not os.path.isdir(repo):
         raise ValueError(f"repo_path is not a directory: {repo}")
@@ -452,9 +458,43 @@ def _embed_bg(repo: str):
     threading.Thread(target=_do, daemon=True, name=f"embed:{repo[-20:]}").start()
 
 
+# Un manifiesto en la carpeta la hace proyecto aunque no use git.
+_PROJECT_MARKERS = ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "package.json",
+                    "tsconfig.json", "deno.json", "go.mod", "Cargo.toml", "pom.xml", "build.gradle",
+                    "build.gradle.kts", "build.sbt", "Gemfile", "composer.json", "mix.exs",
+                    "Package.swift", "pubspec.yaml", "CMakeLists.txt", "Makefile")
+_PROJECT_GLOBS = ("*.sln", "*.csproj")
+
+
 def _is_project(repo: str) -> bool:
-    """No precalentar $HOME ni la raíz del disco (cliente lanzado fuera de un proyecto)."""
-    return repo != os.path.abspath(os.path.expanduser("~")) and os.path.dirname(repo) != repo
+    """Carpeta acotada a UN proyecto: dentro de un repo git (raíz, subcarpeta o worktree,
+    donde `.git` es un fichero) o con un manifiesto propio. Nunca $HOME ni la raíz del disco,
+    y un .git en el home o por encima (dotfiles) no hace proyecto a lo que cuelga de él. Una
+    carpeta de trabajo con varios repos DENTRO no lo es: indexarla entera costó gigas por
+    sesión (informe de uso 2026-12-09)."""
+    home = os.path.normcase(os.path.realpath(Path.home()))
+    d = os.path.realpath(repo)
+    if os.path.normcase(d) == home or os.path.dirname(d) == d:
+        return False
+    if (any(os.path.isfile(os.path.join(d, m)) for m in _PROJECT_MARKERS)
+            or any(next(Path(d).glob(g), None) for g in _PROJECT_GLOBS)):
+        return True
+    while os.path.dirname(d) != d:
+        nd = os.path.normcase(d)
+        if nd == home or home.startswith(nd.rstrip(os.sep) + os.sep):
+            return False                 # el home o una carpeta que lo contiene
+        if os.path.exists(os.path.join(d, ".git")):
+            return True
+        d = os.path.dirname(d)
+    return False
+
+
+def _default_repo() -> str | None:
+    """LEO_REPO (elección explícita) o el cwd si es un proyecto; None si no hay ninguno."""
+    if os.getenv("LEO_REPO"):
+        return os.path.abspath(os.getenv("LEO_REPO"))
+    cwd = os.path.abspath(".")
+    return cwd if _is_project(cwd) else None
 
 
 # Extensiones C que el servidor importa perezosamente. En Windows, el primer import de
@@ -475,19 +515,22 @@ def _preload_native():
             log.warning(f"preload {name} fallo: {e}")
 
 
-def _warmup(repo: str):
+def _warmup(repo: str | None):
     """Arranque sin bloquear el handshake MCP: índice y carga del modelo en background
     (los clientes matan el server si el handshake tarda). Los imports nativos ya los
     hizo _preload_native en el hilo principal."""
 
+    if repo is None:   # fuera de un proyecto: nada que precalentar ni vigilar
+        log.info("warmup: %s is not a project, nothing indexed", os.path.abspath("."))
+        return
+
     def _bg():
-        if _is_project(repo):
-            try:
-                _index(repo)
-            except Exception as e:
-                print(f"[leo-mcp] indexing {repo} failed: {e}", file=sys.stderr)
-                log.warning(f"warmup index fallo: {e}")
-            _embed_bg(repo)
+        try:
+            _index(repo)
+        except Exception as e:
+            print(f"[leo-mcp] indexing {repo} failed: {e}", file=sys.stderr)
+            log.warning(f"warmup index fallo: {e}")
+        _embed_bg(repo)
         if engine.SEMANTIC:
             try:
                 engine._get_vector_store(repo).search("warmup")  # carga el modelo
@@ -511,7 +554,7 @@ async def main():
         # ...pero sys.stdout tiene su propio buffer: con un pipe, lo impreso esperaba en él y se
         # vaciaba al salir, con el fd 1 ya devuelto al canal. Tras el claim, print → stderr.
         sys.stdout = sys.stderr
-        _warmup(os.path.abspath(os.getenv("LEO_REPO") or "."))
+        _warmup(_default_repo())
         await server.run(read, write, server.create_initialization_options())
 
 

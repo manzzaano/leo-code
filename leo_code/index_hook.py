@@ -40,7 +40,7 @@ def run(payload: dict) -> list[str] | None:
     # Solo rutas absolutas: una vacía o relativa se resolvería contra la carpeta de ESTE
     # proceso e indexaría otro repo.
     if (not isinstance(cwd, str) or not os.path.isabs(cwd)
-            or not os.path.isdir(os.path.join(cwd, ".git"))):
+            or not os.path.exists(os.path.join(cwd, ".git"))):
         return None
     # Un home con dotfiles en git: indexaría todo el home en cada sesión abierta ahí.
     if os.path.normcase(os.path.abspath(cwd)) == os.path.normcase(str(Path.home())):
