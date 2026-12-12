@@ -1,0 +1,175 @@
+"""Mapa precalculado del guard_hook (informe de uso 2026-12-09, F4): con el tope de 2 MB el
+aviso no salía nunca en un repo real (central ≈ 9 MB; saleor 81k símbolos = 6,3 s por
+edición sin tope). El servidor y `leo-mcp index` escriben junto al índice los llamadores
+sin test de cada definición; el hook solo parsea el archivo editado y mira el mapa."""
+import gzip
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from leo_code import engine, guard_hook
+
+CORE = ("def get_session():\n    return 1\n\n\n"
+        "def safe_reader():\n    return get_session()\n\n\n"
+        "def lonely_writer():\n    return get_session()\n")
+TEST = "from core import safe_reader\n\ndef test_safe_reader():\n    assert safe_reader() == 1\n"
+
+
+def _write(p: Path, body: str) -> Path:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(body, encoding="utf-8")
+    return p
+
+
+@pytest.fixture
+def motor(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine, "_CACHE_DIR", tmp_path / "cache")
+    for attr in ("_structural_at", "_generation", "_synced_at", "_save_timers", "_guard_maps"):
+        monkeypatch.setattr(engine, attr, {})
+    monkeypatch.setattr(engine, "_indexer", None)
+    monkeypatch.setattr(engine, "_SAVE_DEBOUNCE_S", 0.0)
+    monkeypatch.setattr(engine, "_WATCH", False)
+    monkeypatch.delenv("LEO_REPO", raising=False)
+    yield tmp_path
+    engine._get_indexer().stop_watch()
+
+
+def _repo(root: Path) -> Path:
+    (root / ".git").mkdir(parents=True)
+    _write(root / "core.py", CORE)
+    _write(root / "tests" / "test_core.py", TEST)
+    engine.ensure_structural(str(root))
+    return root
+
+
+def _caps(root):
+    return engine._repo_caps(engine._get_indexer(), str(root))
+
+
+def _edit(path: Path, cwd: Path, old="    return 1"):
+    return guard_hook.run({"tool_name": "Edit", "cwd": str(cwd),
+                           "tool_input": {"file_path": str(path), "old_string": old}},
+                          started=time.monotonic())
+
+
+def test_el_mapa_tiene_lo_mismo_que_el_aviso_en_vivo(motor):
+    root = _repo(motor / "app")
+    gmap = guard_hook.build_guard_map(_caps(root), str(root))
+    assert [r[0] for r in gmap["core.py:get_session"]] == ["lonely_writer"]
+    assert not any(k.startswith("tests/") for k in gmap), "los tests no se revisan"
+    assert "core.py:lonely_writer" not in gmap, "sin llamadores, nada que avisar"
+
+
+def test_con_mapa_avisa_aunque_el_indice_pase_del_tope(motor, monkeypatch):
+    root = _repo(motor / "app")
+    monkeypatch.setattr(guard_hook, "_MAX_INDEX_MB", 0.0)   # sin mapa: mudo, como antes
+    assert _edit(root / "core.py", root) is None
+    guard_hook.write_guard_map(str(root), _caps(root))
+    out = _edit(root / "core.py", root)
+    assert out and "lonely_writer" in out["hookSpecificOutput"]["additionalContext"]
+    assert "get_session" in out["systemMessage"] and "dependents" not in out["systemMessage"]
+
+
+def test_con_mapa_no_carga_el_indice(motor, monkeypatch):
+    root = _repo(motor / "app")
+    guard_hook.write_guard_map(str(root), _caps(root))
+    monkeypatch.setattr(guard_hook, "_load_caps", lambda repo: pytest.fail("cargó el índice"))
+    assert _edit(root / "core.py", root) is not None
+
+
+def test_sesion_en_carpeta_con_repos_dentro_usa_el_repo_del_archivo(motor):
+    """Sesión abierta en `Trabajo/`, edición en `Trabajo/repos/app/core.py`."""
+    trabajo = motor / "Trabajo"
+    root = _repo(trabajo / "repos" / "app")
+    guard_hook.write_guard_map(str(root), _caps(root))
+    out = _edit(root / "core.py", trabajo)
+    assert out and "lonely_writer" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_mapa_roto_cae_al_indice(motor):
+    root = _repo(motor / "app")
+    p = guard_hook.guard_map_path(str(root))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"no es gzip")
+    out = _edit(root / "core.py", root)
+    assert out and "dependents" in out["systemMessage"], "camino en vivo, con el total"
+
+
+def test_construir_el_mapa_no_toca_las_capsulas_vivas(motor):
+    """link_http_edges añade aristas en sitio: en el servidor son las cápsulas vivas."""
+    root = motor / "app"
+    _write(root / "api.py", "@app.get('/api/user')\ndef get_user():\n    return 1\n")
+    _write(root / "web.py", "def load():\n    return fetch('/api/user')\n")
+    _repo(root)
+    caps = _caps(root)
+    antes = [(c.id, list(c.calls or ()), json.dumps(c.properties or {}, sort_keys=True, default=str))
+             for c in caps]
+    gmap = guard_hook.build_guard_map(caps, str(root))
+    assert "load" in [r[0] for r in gmap["api.py:get_user"]], "la arista HTTP cuenta"
+    assert antes == [(c.id, list(c.calls or ()), json.dumps(c.properties or {}, sort_keys=True,
+                      default=str)) for c in caps]
+
+
+def test_write_es_atomico_y_legible(motor):
+    root = _repo(motor / "app")
+    p = guard_hook.write_guard_map(str(root), _caps(root))
+    data = json.loads(gzip.decompress(p.read_bytes()))
+    assert data["map"]["core.py:get_session"][0][:3] == ["lonely_writer", "function", "core.py"]
+    assert not list(p.parent.glob("*.tmp*"))
+
+
+def test_el_servidor_agenda_el_mapa_una_vez_por_intervalo(motor, monkeypatch):
+    root = str(_repo(motor / "app"))
+    hechos = []
+    monkeypatch.setattr(engine, "_build_guard_map",
+                        lambda repo: (hechos.append(repo), engine._guard_maps.__setitem__(
+                            repo, (time.monotonic(), None))))
+    engine.schedule_guard_map(root)
+    for _ in range(100):
+        if hechos:
+            break
+        time.sleep(0.01)
+    engine.schedule_guard_map(root)          # dentro del intervalo: queda pendiente, no corre
+    engine.schedule_guard_map(root)          # y no se apila otro
+    time.sleep(0.1)
+    assert hechos == [root]
+    assert engine._guard_maps[root][1] is not None
+    engine._guard_maps[root][1].cancel()
+
+
+def test_ensure_guard_map_solo_si_falta_o_es_viejo(motor, monkeypatch):
+    root = str(_repo(motor / "app"))
+    engine.flush_index(root)
+    agendados = []
+    monkeypatch.setattr(engine, "schedule_guard_map", agendados.append)
+    engine.ensure_guard_map(root)
+    assert agendados == [root], "falta: se agenda"
+    guard_hook.write_guard_map(root, _caps(root))
+    engine.ensure_guard_map(root)
+    assert agendados == [root], "al día: no"
+
+
+def test_cli_index_escribe_el_mapa(motor, capsys):
+    root = motor / "app"
+    (root / ".git").mkdir(parents=True)
+    _write(root / "core.py", CORE)
+    _write(root / "tests" / "test_core.py", TEST)
+    from leo_code import cli
+    assert cli.cmd_index(type("A", (), {"repo": str(root)})()) == 0
+    assert guard_hook.guard_map_path(str(root)).exists()
+
+
+@pytest.mark.parametrize("contenido", [{"index_format": -1, "map": {"core.py:get_session": [["x", "function", "x.py", 1]]}},
+                                       {"index_format": None, "map": []}, ["no", "dict"]])
+def test_mapa_de_otro_formato_o_con_otra_forma_cae_al_indice(motor, contenido):
+    root = _repo(motor / "app")
+    if isinstance(contenido, dict) and contenido["index_format"] is None:
+        contenido = {**contenido, "index_format": engine._INDEX_FORMAT}
+    p = guard_hook.guard_map_path(str(root))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(gzip.compress(json.dumps(contenido).encode()))
+    out = _edit(root / "core.py", root)
+    assert out and "lonely_writer" in out["hookSpecificOutput"]["additionalContext"]
+    assert "dependents" in out["systemMessage"], "camino en vivo, no el mapa"

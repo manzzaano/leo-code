@@ -207,6 +207,12 @@ _structural_at: dict[str, float] = {}  # repo -> monotonic del último load/buil
 _generation: dict[str, int] = {}       # repo -> sube cuando cambian sus cápsulas (clave de caché)
 _SAVE_DEBOUNCE_S = 3.0  # espera tras el último cambio antes de escribir el índice a disco
 _save_timers: dict[str, tuple] = {}   # repo -> (Timer, ruta fijada al agendar)
+# Mapa del guard_hook (llamadores sin test por definición): ~9 s de CPU a 81k símbolos, así
+# que se rehace en un hilo y como mucho cada _GUARD_MAP_EVERY_S. Un mapa algo viejo solo
+# pierde llamadores añadidos en esos minutos; el archivo editado se parsea siempre al día.
+_GUARD_MAP_EVERY_S = float(os.getenv("LEO_GUARD_MAP_EVERY_S", "300"))
+_guard_maps: dict[str, tuple] = {}    # repo -> (monotonic del último arranque, Timer pendiente)
+_guard_map_lock = threading.Lock()
 _synced_at: dict[str, float] = {}   # repo -> reloj de pared del último sync (marca de `since_mtime`)
 
 _RESYNC_S = 5.0    # intervalo MÍNIMO entre re-walks del repo
@@ -279,6 +285,8 @@ def _write_index(repo: str, path: Path, timer: bool = False) -> None:
         if items:   # si no, nada de este repo que cachear (repo vacío, o ya purgado)
             path.parent.mkdir(parents=True, exist_ok=True)
             idx.save(str(path), items=items)
+            if timer:   # escritura diferida = servidor vivo: el mapa del hook, en su hilo
+                schedule_guard_map(repo)
     except Exception as e:   # el índice en disco es una CACHÉ: fallar al escribirla
         print(f"[leo-mcp] could not write the index cache: {e}", file=sys.stderr)
     finally:
@@ -307,6 +315,46 @@ def _schedule_save(repo: str) -> None:
     t.name = f"leo-save:{Path(repo).name}"
     _save_timers[repo] = (t, path)
     t.start()
+
+
+def schedule_guard_map(repo: str) -> None:
+    """Agenda rehacer el mapa del guard_hook: ya si nunca se hizo en este proceso, si no al
+    cumplirse _GUARD_MAP_EVERY_S del anterior. Uno pendiente por repo; nunca dos a la vez."""
+    with _guard_map_lock:
+        last, pending = _guard_maps.get(repo, (None, None))
+        if pending is not None:
+            return
+        wait = 0.0 if last is None else max(0.0, last + _GUARD_MAP_EVERY_S - time.monotonic())
+        t = threading.Timer(wait, _build_guard_map, args=(repo,))
+        t.daemon = True
+        t.name = f"leo-guard-map:{Path(repo).name}"
+        _guard_maps[repo] = (last, t)
+        t.start()
+
+
+def ensure_guard_map(repo: str) -> None:
+    """Servidor recién arrancado con índice de disco y sin ediciones: sin esto el mapa no se
+    haría nunca. Lo agenda si falta o es más viejo que el índice."""
+    from leo_code.guard_hook import guard_map_path
+    idx_path, map_path = repo_index_path(repo), guard_map_path(repo)
+    try:
+        stale = not map_path.exists() or map_path.stat().st_mtime < idx_path.stat().st_mtime
+    except OSError:
+        return
+    if stale:
+        schedule_guard_map(repo)
+
+
+def _build_guard_map(repo: str) -> None:
+    with _guard_map_lock:
+        _guard_maps[repo] = (time.monotonic(), None)
+    with _index_lock:
+        caps = _repo_caps(_get_indexer(), repo)
+    try:
+        from leo_code.guard_hook import write_guard_map
+        write_guard_map(repo, caps)
+    except Exception as e:   # caché: un fallo deja el hook en su camino sin mapa
+        print(f"[leo-mcp] could not write the guard map: {e}", file=sys.stderr)
 
 
 def flush_index(repo: str | None = None) -> None:

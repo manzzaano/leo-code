@@ -14,6 +14,10 @@ Reglas duras, todas con test:
   · NUNCA indexa: sin índice en caché, silencio (construirlo dentro de una edición
     costaría segundos).
   · Índice por encima del umbral → silencio: a 300k símbolos cargarlo cuesta ~3 s.
+    Por eso el servidor y `leo-mcp index` dejan junto al índice un MAPA precalculado
+    (guard-map): por cada definición, sus llamadores directos sin test. Con él el hook
+    solo parsea el archivo editado y mira el mapa, sin tope de tamaño (informe de uso
+    2026-12-09, F4: con el tope de 2 MB el aviso no salía nunca en un repo real).
 
 Contrato: lee el JSON del hook por stdin, escribe JSON por stdout. Se prueba así.
 """
@@ -107,6 +111,100 @@ def _load_caps(repo: str) -> list:
     return engine._repo_caps(idx, repo)
 
 
+GUARD_MAP_NAME = "guard-map-v1.json.gz"
+
+
+def guard_map_path(repo: str) -> Path:
+    from leo_code import engine
+    return engine.repo_index_path(repo).parent / GUARD_MAP_NAME
+
+
+def _repo_candidates(path: Path, cwd: str) -> list[str]:
+    """Repos donde buscar índice, en orden: la raíz git que contiene el archivo editado
+    y luego el cwd de la sesión. Una sesión abierta en una carpeta con varios repos dentro
+    edita `repos/x/a.py`: el índice es el de `repos/x`, no el de la carpeta (F4)."""
+    out, home = [], os.path.normcase(str(Path.home()))
+    d = str(path.parent)
+    while os.path.dirname(d) != d and os.path.normcase(d) != home:
+        if os.path.exists(os.path.join(d, ".git")):
+            out.append(d)
+            break
+        d = os.path.dirname(d)
+    if os.path.normcase(cwd) not in map(os.path.normcase, out):
+        out.append(cwd)
+    return out
+
+
+def _detached(caps: list) -> dict:
+    """Copias con sus propias listas: link_http_edges añade aristas en sitio, y en el
+    servidor las cápsulas son las del índice vivo que otros hilos están usando."""
+    import copy
+    out = {}
+    for c in caps:
+        d = copy.copy(c)
+        d.calls = list(c.calls or ())
+        d.properties = dict(c.properties or {})
+        if "xlang_calls" in d.properties:
+            d.properties["xlang_calls"] = list(d.properties["xlang_calls"])
+        out[d.id] = d
+    return out
+
+
+def build_guard_map(caps: list, repo: str) -> dict:
+    """{"ruta/rel.py:Qual": [[qual, tipo, ruta, línea], ...]}: solo las definiciones con
+    algún llamador directo sin test, con la misma regla que el aviso en vivo."""
+    from leo_code.core.boundary import link_http_edges
+    from leo_code.core.graphquery import _qual
+    from leo_code.core.guardian import Guardian
+
+    by_id = _detached(caps)
+    link_http_edges(by_id)
+    guard = Guardian(by_id, repo)
+    out: dict[str, list] = {}
+    for cap in by_id.values():
+        if not guard.gq._is_def(cap) or guard._is_test(cap, guard._root):
+            continue
+        risky = _risky_callers(guard, cap)
+        if risky:
+            rows = out.setdefault(f"{_rel(cap.file_path, repo)}:{_qual(cap)}", [])
+            for c in risky:   # homónimas en un archivo comparten clave: sin filas repetidas
+                row = [_qual(c), c.type, _rel(c.file_path, repo), c.start_line]
+                if row not in rows:
+                    rows.append(row)
+    return out
+
+
+def write_guard_map(repo: str, caps: list) -> Path | None:
+    """Calcula y escribe el mapa de forma atómica. None si no hay nada que escribir."""
+    import gzip
+    if not caps:
+        return None
+    from leo_code import engine
+    data = {"repo": repo, "index_format": engine._INDEX_FORMAT, "map": build_guard_map(caps, repo)}
+    path = guard_map_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    import threading
+    tmp = path.with_suffix(f".tmp{os.getpid()}-{threading.get_ident()}")
+    tmp.write_bytes(gzip.compress(json.dumps(data, ensure_ascii=False).encode("utf-8"), 6))
+    os.replace(tmp, path)
+    return path
+
+
+def _load_guard_map(repo: str) -> dict | None:
+    """El mapa, o None (camino sin mapa) si falta, está roto o es de otro formato de índice:
+    las claves salen de las cápsulas, y un formato nuevo puede cambiar cómo se nombran."""
+    import gzip
+    from leo_code import engine
+    try:
+        data = json.loads(gzip.decompress(guard_map_path(repo).read_bytes()))
+    except (OSError, ValueError, EOFError):
+        return None
+    if not isinstance(data, dict) or data.get("index_format") != engine._INDEX_FORMAT:
+        return None
+    gmap = data.get("map")
+    return gmap if isinstance(gmap, dict) else None
+
+
 def _rel(path: str, repo: str | None) -> str:
     """Ruta relativa al repo con `/`, como cita el server MCP; absoluta si no se puede."""
     try:
@@ -156,33 +254,65 @@ def _report(caps: list, symbols: list, repo: str | None = None,
     if _late(started):
         return None
     for cap in symbols:
-        # El bloque `if __name__ == "__main__":` no lo ejecuta ningún test: contado, cada
-        # `main` avisaba (17/11, +17 avisos en leo-code). Es un punto de entrada, no un uso.
-        risky = {c.id: c for c in guard.gq.callers_of_def(cap)
-                 if not guard._is_test(c, guard._root) and not guard.is_covered(c)
-                 and not (c.type == "entrypoint" and c.name.endswith(".__main__"))}
+        risky = _risky_callers(guard, cap)
         if not risky:
             continue
-        risky = sorted(risky.values(), key=lambda c: (c.file_path or "", c.start_line or 0))
         rel, name = _rel(cap.file_path, repo), _qual(cap)
         # Solo la cuenta: `impact` sin el `is_covered` por dependiente de `review` (2,7 frente
         # a 5,0 ms por símbolo), y su nota dice si el recorrido se paró en el límite.
         proof = guard.gq.impact(f"{rel}:{name}")
         total = f"{len(proof.cites)}{'+' if 'stopped at' in proof.note else ''}"
-        shown = risky[:_MAX_SYMBOLS_REPORTED]
-        rest = len(risky) - len(shown)
-        lines = [f"leo-mcp: `{name}` ({rel}:{cap.start_line}) has {len(risky)} direct caller(s) "
-                 f"with NO test covering them ({total} dependent(s) in total):"]
-        lines += [f"  · {_qual(c)} ({c.type}) @ {_rel(c.file_path, repo)}:{c.start_line}"
-                  for c in shown]
-        if rest > 0:
-            lines.append(f"  · …and {rest} more")
-        lines.append("Check those call sites before you change the signature or the behaviour, "
-                     "or cover them first. This comes from the static call graph: dependencies "
-                     "through WebSockets, queues, subprocesses or string-built dispatch are not "
-                     "in it, so this list can be incomplete.")
-        human = f"leo: {name} → {len(risky)} direct caller(s) with no test ({total} dependents)"
-        return "\n".join(lines), human
+        rows = [[_qual(c), c.type, _rel(c.file_path, repo), c.start_line] for c in risky]
+        return _message(name, rel, cap.start_line, rows, total)
+    return None
+
+
+def _risky_callers(guard, cap) -> list:
+    """Llamadores directos de `cap` que no son tests ni los alcanza un test, por posición.
+    El bloque `if __name__ == "__main__":` no lo ejecuta ningún test: contado, cada `main`
+    avisaba (17/11, +17 avisos en leo-code). Es un punto de entrada, no un uso."""
+    risky = {c.id: c for c in guard.gq.callers_of_def(cap)
+             if not guard._is_test(c, guard._root) and not guard.is_covered(c)
+             and not (c.type == "entrypoint" and c.name.endswith(".__main__"))}
+    return sorted(risky.values(), key=lambda c: (c.file_path or "", c.start_line or 0))
+
+
+def _message(name: str, rel: str, line, rows: list, total: str | None) -> tuple[str, str]:
+    """(contexto para el agente, línea para el humano). `rows`: [qual, tipo, ruta, línea].
+    `total` (dependientes transitivos) solo en vivo: precalcularlo para cada definición
+    costaba ~20 s en un repo de 81k símbolos."""
+    shown = rows[:_MAX_SYMBOLS_REPORTED]
+    rest = len(rows) - len(shown)
+    extra = f" ({total} dependent(s) in total)" if total else ""
+    lines = [f"leo-mcp: `{name}` ({rel}:{line}) has {len(rows)} direct caller(s) "
+             f"with NO test covering them{extra}:"]
+    lines += [f"  · {q} ({t}) @ {r}:{ln}" for q, t, r, ln in shown]
+    if rest > 0:
+        lines.append(f"  · …and {rest} more")
+    lines.append("Check those call sites before you change the signature or the behaviour, "
+                 "or cover them first. This comes from the static call graph: dependencies "
+                 "through WebSockets, queues, subprocesses or string-built dispatch are not "
+                 "in it, so this list can be incomplete.")
+    human = f"leo: {name} → {len(rows)} direct caller(s) with no test"
+    human += f" ({total} dependents)" if total else ""
+    return "\n".join(lines), human
+
+
+def _from_map(gmap: dict, path: Path, line: int | None, repo: str) -> tuple[str, str] | None:
+    """Aviso desde el mapa precalculado: parsea SOLO el archivo editado (ms) para saber
+    qué definición toca la edición, y busca sus llamadores sin test en el mapa."""
+    from leo_code.core.graphquery import _qual
+    from leo_code.core.parser import extract_from_file
+    from leo_code.rag.indexer import Indexer
+    try:
+        caps = extract_from_file(str(path), Indexer.CODE_EXTENSIONS[path.suffix.lower()])
+    except Exception:
+        return None
+    for cap in _symbols_at(caps, path, line):
+        rel, name = _rel(cap.file_path, repo), _qual(cap)
+        rows = gmap.get(f"{rel}:{name}")
+        if rows:
+            return _message(name, rel, cap.start_line, rows, None)
     return None
 
 
@@ -202,17 +332,49 @@ def run(payload: dict, started: float) -> dict | None:
     if path.suffix.lower() not in Indexer.CODE_EXTENSIONS:
         return None
 
-    repo = os.path.abspath(os.getenv("LEO_REPO") or payload.get("cwd") or ".")
+    cwd = os.path.abspath(payload.get("cwd") or ".")
     if os.name == "nt":
         # Windows no distingue mayúsculas: `c:/users/...` es el mismo repo, pero el índice
         # va por la ruta exacta. realpath devuelve la grafía real del disco.
-        repo, path = os.path.realpath(repo), Path(os.path.realpath(path))
-    rel = Path(_rel(str(path), repo))
-    if rel.is_absolute() or rel.parts[:1] == ("..",):
-        return None   # fuera del repo indexado
-    if _is_test_path(rel):
-        return None   # un test: nada que romper (ruta en el repo: el repo puede vivir bajo `test/`)
+        cwd, path = os.path.realpath(cwd), Path(os.path.realpath(path))
+    if os.getenv("LEO_REPO"):   # misma grafía que el servidor: el índice va por la ruta
+        env_repo = os.path.abspath(os.environ["LEO_REPO"])
+        repos = [os.path.realpath(env_repo) if os.name == "nt" else env_repo]
+    else:
+        repos = _repo_candidates(path, cwd)
+    old = tool_input.get("old_string")
+    for repo in repos:
+        rel = Path(_rel(str(path), repo))
+        if rel.is_absolute() or rel.parts[:1] == ("..",):
+            continue   # fuera de este repo
+        if _is_test_path(rel):
+            return None   # un test: nada que romper (ruta en el repo: el repo puede vivir bajo `test/`)
+        gmap = _load_guard_map(repo)
+        if gmap is not None:
+            found = _from_map(gmap, path, _line_of(path, old) if old else None, repo)
+            return _output(found) if found else None
+        if _index_exists(repo):
+            return _from_index(repo, path, old, started)
+    return None
 
+
+def _index_exists(repo: str) -> bool:
+    from leo_code import engine
+    return engine.repo_index_path(repo).exists()
+
+
+def _output(found: tuple[str, str]) -> dict:
+    context, human = found
+    # Sin `permissionDecision`: esto informa, no decide. `systemMessage` es campo
+    # universal, en el nivel superior: dentro de hookSpecificOutput no se le muestra a
+    # la persona (docs de hooks de Claude Code).
+    return {"systemMessage": human,
+            "hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                   "additionalContext": context}}
+
+
+def _from_index(repo: str, path: Path, old: str | None, started: float) -> dict | None:
+    """Camino sin mapa (índice de una versión anterior): carga el índice entero, con tope."""
     if time.monotonic() - started > _DEADLINE_S:
         return None
     caps = _load_caps(repo)
@@ -221,22 +383,12 @@ def run(payload: dict, started: float) -> dict | None:
     from leo_code import engine
     caps = _fresh(caps, path, engine.repo_index_path(repo).stat().st_mtime)
 
-    old = tool_input.get("old_string")
     line = _line_of(path, old) if old else None
     symbols = _symbols_at(caps, path, line)
     if not symbols or time.monotonic() - started > _DEADLINE_S:
         return None
-
     found = _report(caps, symbols, repo, started)
-    if found is None:
-        return None
-    context, human = found
-    # Sin `permissionDecision`: esto informa, no decide. `systemMessage` es campo
-    # universal, en el nivel superior: dentro de hookSpecificOutput no se le muestra a
-    # la persona (docs de hooks de Claude Code).
-    return {"systemMessage": human,
-            "hookSpecificOutput": {"hookEventName": "PreToolUse",
-                                   "additionalContext": context}}
+    return _output(found) if found else None
 
 
 def read_payload() -> dict:

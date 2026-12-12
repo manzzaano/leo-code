@@ -133,6 +133,7 @@ def _fmt_langs(by_language: dict) -> str:
 def _index(repo: str) -> None:
     """Índice al día + una línea a stderr cuando hubo trabajo (visible en los logs MCP del cliente)."""
     stats = engine.ensure_structural(repo)
+    engine.ensure_guard_map(repo)   # el aviso antes de editar lee este mapa (F4)
     if stats:
         print(f"[leo-mcp] {stats['action']} {repo}: {stats['capsules']:,} symbols "
               f"({_fmt_langs(stats['by_language'])}) in {stats['seconds']}s", file=sys.stderr)
