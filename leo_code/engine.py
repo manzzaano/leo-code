@@ -252,6 +252,53 @@ def repo_index_path(repo: str) -> Path:
     return _CACHE_DIR / "repos" / f"{Path(repo).name}-{h}" / f"index-v{_INDEX_FORMAT}.json.gz"
 
 
+try:
+    _CACHE_MAX_AGE_DAYS = float(os.getenv("LEO_CACHE_MAX_AGE_DAYS", "60"))
+except ValueError:   # un valor roto no puede tumbar el import (ni el hook, que importa engine)
+    _CACHE_MAX_AGE_DAYS = 60.0
+_INDEX_FILE = re.compile(r"index(?:-v(\d+))?\.json\.gz$")
+_REPO_DIR = re.compile(r".+-[0-9a-f]{8}")   # nombre que da repo_index_path
+_LAST_USED = "last-used"   # se toca al CARGAR: el mtime del índice marca el sync y no se toca
+
+
+def prune_cache(now: float | None = None) -> tuple[int, int]:
+    """Barre la caché de índices (informe de uso 2026-12-09, F5: nada se borraba nunca; en
+    un equipo de desarrollo, 170 de 182 MB eran formatos viejos). En cada carpeta de repo
+    borra los índices de formatos ANTERIORES al actual (uno posterior puede ser de otra
+    versión instalada a la vez) y, si nada en ella se tocó en _CACHE_MAX_AGE_DAYS, la carpeta
+    entera: copias, worktrees y temporales borrados no avisan. Es caché: se rehace sola.
+    Devuelve (archivos, carpetas) borrados."""
+    import shutil
+    root = _CACHE_DIR / "repos"
+    now = time.time() if now is None else now
+    files = dirs = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0, 0
+    for d in entries:
+        try:
+            if d.is_symlink() or not d.is_dir() or not _REPO_DIR.fullmatch(d.name):
+                continue
+            children = list(d.iterdir())
+            if not any(_INDEX_FILE.fullmatch(c.name) or c.name.startswith("guard-map")
+                       or c.name == _LAST_USED for c in children):
+                continue   # no es una carpeta de índice de leo-mcp: no se toca
+            newest = max((c.stat().st_mtime for c in children), default=d.stat().st_mtime)
+            if _CACHE_MAX_AGE_DAYS > 0 and now - newest > _CACHE_MAX_AGE_DAYS * 86400:
+                shutil.rmtree(d)
+                dirs += 1
+                continue
+            for c in children:
+                m = _INDEX_FILE.fullmatch(c.name)
+                if m and int(m.group(1) or 0) < _INDEX_FORMAT:
+                    c.unlink()
+                    files += 1
+        except OSError:
+            continue   # otro proceso escribiendo o borrando a la vez: ya se barrerá
+    return files, dirs
+
+
 def generation(repo: str) -> int:
     return _generation.get(repo, 0)
 
@@ -346,15 +393,20 @@ def ensure_guard_map(repo: str) -> None:
 
 
 def _build_guard_map(repo: str) -> None:
+    import logging
+    log = logging.getLogger("leo.engine")
     with _guard_map_lock:
         _guard_maps[repo] = (time.monotonic(), None)
     with _index_lock:
         caps = _repo_caps(_get_indexer(), repo)
+    t = time.monotonic()
     try:
         from leo_code.guard_hook import write_guard_map
         write_guard_map(repo, caps)
+        log.info("guard map for %s: %d symbols in %.1fs", repo, len(caps), time.monotonic() - t)
     except Exception as e:   # caché: un fallo deja el hook en su camino sin mapa
         print(f"[leo-mcp] could not write the guard map: {e}", file=sys.stderr)
+        log.warning("guard map for %s failed: %s", repo, e)
 
 
 def flush_index(repo: str | None = None) -> None:
@@ -408,6 +460,10 @@ def ensure_structural(repo: str) -> dict | None:
             try:
                 idx.load(str(path), merge=True)
                 action = "load"
+                try:   # uso sin cambios: que el barrido de la caché no la dé por abandonada
+                    (path.parent / _LAST_USED).touch()
+                except OSError:
+                    pass
             except Exception:
                 path.unlink(missing_ok=True)  # caché corrupta → rebuild
         # Marca de "desde cuándo mirar": la del sync anterior de ESTA sesión, y si no

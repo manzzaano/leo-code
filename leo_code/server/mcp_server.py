@@ -130,11 +130,36 @@ def _fmt_langs(by_language: dict) -> str:
     return " · ".join(f"{lang} {n:,}" for lang, n in list(by_language.items())[:4])
 
 
+def _peak_mb() -> int | None:
+    """Pico de memoria del proceso en MB (F6: el informe midió gigas sin rastro en el log)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            import ctypes.wintypes as w
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [("cb", w.DWORD), ("faults", w.DWORD), ("peak", ctypes.c_size_t)] + [
+                    (f"f{i}", ctypes.c_size_t) for i in range(7)]
+            k = ctypes.WinDLL("kernel32")   # propio: no cambiar las firmas del windll global
+            k.GetCurrentProcess.restype = w.HANDLE
+            k.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.POINTER(_PMC), w.DWORD]
+            pmc = _PMC(cb=ctypes.sizeof(_PMC))
+            ok = k.K32GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb)
+            return round(pmc.peak / 2**20) if ok else None
+        import resource
+        kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return round(kb / (2**20 if sys.platform == "darwin" else 2**10))   # macOS: bytes
+    except Exception:
+        return None
+
+
 def _index(repo: str) -> None:
     """Índice al día + una línea a stderr cuando hubo trabajo (visible en los logs MCP del cliente)."""
     stats = engine.ensure_structural(repo)
     engine.ensure_guard_map(repo)   # el aviso antes de editar lee este mapa (F4)
     if stats:
+        log.info("%s %s: %d symbols (%s) in %ss · peak memory %s MB", stats["action"], repo,
+                 stats["capsules"], _fmt_langs(stats["by_language"]), stats["seconds"], _peak_mb())
         print(f"[leo-mcp] {stats['action']} {repo}: {stats['capsules']:,} symbols "
               f"({_fmt_langs(stats['by_language'])}) in {stats['seconds']}s", file=sys.stderr)
 
@@ -542,8 +567,18 @@ def _warmup(repo: str | None):
     threading.Thread(target=_bg, daemon=True, name="warmup-bg").start()
 
 
+def _prune_cache():
+    try:
+        files, dirs = engine.prune_cache()
+        log.info("cache pruned: %d old index file(s), %d stale repo folder(s)", files, dirs)
+    except Exception as e:   # caché: un fallo al barrer no afecta al servidor
+        log.warning(f"prune cache fallo: {e}")
+
+
 async def main():
     setup_logging(log_dir=engine._CACHE_DIR / "logs")
+    log.info("start leo-mcp %s · pid %d · cwd %s · repo %s", __version__, os.getpid(),
+             os.path.abspath("."), _default_repo() or "none (not a project)")
     if os.getenv("LEO_DEBUG_DUMP"):  # diagnóstico: volcar stacks periódicamente a stderr
         import faulthandler
         faulthandler.dump_traceback_later(60, repeat=True, file=sys.stderr)
@@ -556,6 +591,7 @@ async def main():
         # vaciaba al salir, con el fd 1 ya devuelto al canal. Tras el claim, print → stderr.
         sys.stdout = sys.stderr
         _warmup(_default_repo())
+        threading.Thread(target=_prune_cache, daemon=True, name="prune-cache").start()
         await server.run(read, write, server.create_initialization_options())
 
 

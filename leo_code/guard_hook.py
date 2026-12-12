@@ -355,7 +355,24 @@ def run(payload: dict, started: float) -> dict | None:
             return _output(found) if found else None
         if _index_exists(repo):
             return _from_index(repo, path, old, started)
+    _log("debug", "no index or guard map for %s (tried %s)", path, repos)
     return None
+
+
+def _log(level: str, msg: str, *args) -> None:
+    """Al log de la caché (F6: sin rastro no se distinguía «nada que avisar» de «sin índice»).
+    Solo se configura si el nivel lo deja pasar: el hook corre en cada edición."""
+    import logging
+    want = getattr(logging, os.getenv("LEO_LOG_LEVEL", "INFO").upper(), logging.INFO)
+    if getattr(logging, level.upper()) < want:
+        return
+    try:
+        from leo_code import engine
+        from leo_code.logging_config import setup_logging
+        setup_logging(log_dir=engine._CACHE_DIR / "logs")
+        getattr(logging.getLogger("leo.guard_hook"), level)(msg, *args)
+    except Exception:
+        pass   # el log nunca puede frenar una edición
 
 
 def _index_exists(repo: str) -> bool:
@@ -365,6 +382,7 @@ def _index_exists(repo: str) -> bool:
 
 def _output(found: tuple[str, str]) -> dict:
     context, human = found
+    _log("info", "warned: %s", human)
     # Sin `permissionDecision`: esto informa, no decide. `systemMessage` es campo
     # universal, en el nivel superior: dentro de hookSpecificOutput no se le muestra a
     # la persona (docs de hooks de Claude Code).
