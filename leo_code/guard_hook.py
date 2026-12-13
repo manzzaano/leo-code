@@ -448,7 +448,7 @@ def build_map_main(repo: str) -> int:
     t = time.monotonic()
     path = engine.repo_index_path(repo)
     if not path.exists():
-        print(f"[leo-mcp] no index for {repo}", file=sys.stderr)
+        print(f"no index for {repo}", file=sys.stderr)   # el servidor lo antepone con su prefijo
         return 1
     real_stdout, sys.stdout = sys.stdout, sys.stderr   # el indexer imprime al cargar
     try:

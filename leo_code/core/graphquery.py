@@ -610,6 +610,9 @@ class _PyScope:
                 param = recv in pt
                 typed = self._param_typed if param else self._typed
                 forms = pt[recv] if param else lt[recv]
+                if sh and not param and any((m or c) in sh for c, m in forms if m != "{}"):
+                    by_name.append(name)      # `x = C()` con `C` variable local: no es la clase del archivo
+                    continue
                 if local:                     # import dentro de la función: C depende de ella
                     t = typed(forms, name, local, top, binds, here)
                 else:
@@ -635,6 +638,8 @@ class _PyScope:
                     else:
                         for d in t:
                             resolved[d.id] = d
+                if (recv or name) in sh:      # además ligado como variable: puede ser otra cosa
+                    by_name.append(name)
                 continue
             else:
                 # mismo archivo + receptor + nombre → mismo destino. Clave str: el GC no la rastrea

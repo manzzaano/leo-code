@@ -28,6 +28,7 @@ def motor(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "_CACHE_DIR", tmp_path / "cache")
     for attr in ("_structural_at", "_generation", "_synced_at", "_save_timers", "_guard_maps"):
         monkeypatch.setattr(engine, attr, {})
+    monkeypatch.setattr(engine, "_guard_map_again", set())
     monkeypatch.setattr(engine, "_indexer", None)
     monkeypatch.setattr(engine, "_SAVE_DEBOUNCE_S", 0.0)
     monkeypatch.setattr(engine, "_WATCH", False)
@@ -151,6 +152,16 @@ def test_ensure_guard_map_solo_si_falta_o_es_viejo(motor, monkeypatch):
     assert agendados == [root], "al día: no"
 
 
+def test_ensure_guard_map_espera_al_indice_en_disco(motor, monkeypatch):
+    """Simulación 13/12: en frío el índice se escribe diferido y el hijo fallaba con
+    «no index»; la escritura diferida ya agenda el mapa al acabar."""
+    root = str(motor / "app")
+    agendados = []
+    monkeypatch.setattr(engine, "schedule_guard_map", agendados.append)
+    engine.ensure_guard_map(root)
+    assert agendados == []
+
+
 def test_cli_index_escribe_el_mapa(motor, capsys):
     root = motor / "app"
     (root / ".git").mkdir(parents=True)
@@ -181,10 +192,38 @@ def test_el_servidor_construye_el_mapa_en_un_proceso_hijo(motor):
     engine.flush_index(str(root))
     p = guard_hook.guard_map_path(str(root))
     assert not p.exists()
-    engine._build_guard_map(str(root))
+    import subprocess
+    lanzados, real = [], subprocess.run
+    def run(cmd, **kw):
+        lanzados.append(cmd)
+        return real(cmd, **kw)
+    import unittest.mock
+    with unittest.mock.patch.object(subprocess, "run", run):
+        engine._build_guard_map(str(root))
+    assert lanzados and lanzados[0][1:4] == ["-m", "leo_code.guard_hook", "--build-map"]
     assert guard_hook._load_guard_map(str(root))["core.py:get_session"][0][0] == "lonely_writer"
+
+
+def test_mapa_en_curso_no_se_solapa_y_un_cambio_entretanto_se_rehace(motor, monkeypatch):
+    """Revisión externa de 2f54b80: con el intervalo contado desde el arranque, un mapa de más
+    de 300 s se solapaba con el siguiente (dos hijos, el doble de RAM)."""
+    root = str(_repo(motor / "app"))
+    import subprocess
+    agendados, dentro = [], []
+    def run(cmd, **kw):
+        engine.schedule_guard_map(root)          # llega un cambio mientras el hijo trabaja
+        dentro.append(engine._guard_maps[root][1])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(engine, "_GUARD_MAP_EVERY_S", 3600)
+    engine._build_guard_map(root)
+    assert dentro == [True], "en curso: no se agenda otro hijo"
+    pendiente = engine._guard_maps[root][1]
+    assert pendiente is not None and pendiente is not True, "el cambio deja otro agendado"
+    pendiente.cancel()
 
 
 def test_build_map_main_sin_indice_falla_sin_escribir(motor):
     assert guard_hook.build_map_main(str(motor / "nada")) == 1
     assert not guard_hook.guard_map_path(str(motor / "nada")).exists()
+

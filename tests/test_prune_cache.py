@@ -98,3 +98,13 @@ def test_valor_roto_de_la_variable_no_rompe_el_import(monkeypatch):
     finally:
         monkeypatch.delenv("LEO_CACHE_MAX_AGE_DAYS")
         importlib.reload(engine)
+
+
+def test_borra_temporales_viejos_de_escrituras_cortadas(cache):
+    """Un cliente que mata el servidor mientras escribe deja `index-vN.json.gz.tmp<pid>`."""
+    d = cache / "app-1234abcd"
+    cur = engine._INDEX_FORMAT
+    viejos = [_f(d / f"index-v{cur}.json.gz.tmp123", age_days=1), _f(d / "guard-map-v1.json.tmp9-8", age_days=1)]
+    quedan = [_f(d / f"index-v{cur}.json.gz"), _f(d / f"index-v{cur}.json.gz.tmp456")]   # en curso
+    assert engine.prune_cache() == (2, 0)
+    assert not any(p.exists() for p in viejos) and all(p.exists() for p in quedan)

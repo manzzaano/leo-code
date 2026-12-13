@@ -211,7 +211,8 @@ _save_timers: dict[str, tuple] = {}   # repo -> (Timer, ruta fijada al agendar)
 # que se rehace en un hilo y como mucho cada _GUARD_MAP_EVERY_S. Un mapa algo viejo solo
 # pierde llamadores añadidos en esos minutos; el archivo editado se parsea siempre al día.
 _GUARD_MAP_EVERY_S = float(os.getenv("LEO_GUARD_MAP_EVERY_S", "300"))
-_guard_maps: dict[str, tuple] = {}    # repo -> (monotonic del último arranque, Timer pendiente)
+_guard_maps: dict[str, tuple] = {}    # repo -> (monotonic del último mapa hecho, Timer pendiente | True en curso)
+_guard_map_again: set[str] = set()     # repos con un cambio llegado mientras su mapa se hacía
 _guard_map_lock = threading.Lock()
 _synced_at: dict[str, float] = {}   # repo -> reloj de pared del último sync (marca de `since_mtime`)
 
@@ -259,6 +260,7 @@ except ValueError:   # un valor roto no puede tumbar el import (ni el hook, que 
 _INDEX_FILE = re.compile(r"index(?:-v(\d+))?\.json\.gz$")
 _REPO_DIR = re.compile(r".+-[0-9a-f]{8}")   # nombre que da repo_index_path
 _LAST_USED = "last-used"   # se toca al CARGAR: el mtime del índice marca el sync y no se toca
+_TMP_MAX_AGE_S = 3600     # un .tmp más viejo no es de una escritura en curso (tardan segundos)
 
 
 def prune_cache(now: float | None = None) -> tuple[int, int]:
@@ -291,8 +293,9 @@ def prune_cache(now: float | None = None) -> tuple[int, int]:
                 continue
             for c in children:
                 m = _INDEX_FILE.fullmatch(c.name)
-                if m and int(m.group(1) or 0) < _INDEX_FORMAT:
-                    c.unlink()
+                if (m and int(m.group(1) or 0) < _INDEX_FORMAT) or (
+                        ".tmp" in c.name and now - c.stat().st_mtime > _TMP_MAX_AGE_S):
+                    c.unlink()   # .tmp: escritura cortada (cliente que mata el servidor a medias)
                     files += 1
         except OSError:
             continue   # otro proceso escribiendo o borrando a la vez: ya se barrerá
@@ -369,6 +372,9 @@ def schedule_guard_map(repo: str) -> None:
     cumplirse _GUARD_MAP_EVERY_S del anterior. Uno pendiente por repo; nunca dos a la vez."""
     with _guard_map_lock:
         last, pending = _guard_maps.get(repo, (None, None))
+        if pending is True:     # construyéndose: otro al acabar, que este no ve el cambio
+            _guard_map_again.add(repo)
+            return
         if pending is not None:
             return
         wait = 0.0 if last is None else max(0.0, last + _GUARD_MAP_EVERY_S - time.monotonic())
@@ -384,8 +390,9 @@ def ensure_guard_map(repo: str) -> None:
     haría nunca. Lo agenda si falta o es más viejo que el índice."""
     from leo_code.guard_hook import guard_map_path
     idx_path, map_path = repo_index_path(repo), guard_map_path(repo)
-    try:
-        stale = not map_path.exists() or map_path.stat().st_mtime < idx_path.stat().st_mtime
+    try:   # sin índice en disco aún (build en frío, escritura diferida): esa escritura lo agenda
+        idx_mtime = idx_path.stat().st_mtime
+        stale = not map_path.exists() or map_path.stat().st_mtime < idx_mtime
     except OSError:
         return
     if stale:
@@ -399,8 +406,8 @@ def _build_guard_map(repo: str) -> None:
     import logging
     import subprocess
     log = logging.getLogger("leo.engine")
-    with _guard_map_lock:
-        _guard_maps[repo] = (time.monotonic(), None)
+    with _guard_map_lock:   # en curso: schedule_guard_map no agenda otro hasta que acabe
+        _guard_maps[repo] = (_guard_maps.get(repo, (None, None))[0], True)
     kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.PIPE, "text": True, "timeout": 900,
                 "env": {**os.environ, "LEO_CACHE_DIR": str(_CACHE_DIR)}}
@@ -413,6 +420,13 @@ def _build_guard_map(repo: str) -> None:
     except Exception as e:   # caché: un fallo deja el hook en su camino sin mapa
         print(f"[leo-mcp] could not write the guard map: {e}", file=sys.stderr)
         log.warning("guard map for %s failed: %s", repo, e)
+    finally:   # el intervalo cuenta desde que ACABA: un mapa lento no se solapa con el siguiente
+        with _guard_map_lock:
+            _guard_maps[repo] = (time.monotonic(), None)
+            again = repo in _guard_map_again
+            _guard_map_again.discard(repo)
+        if again:
+            schedule_guard_map(repo)
 
 
 def flush_index(repo: str | None = None) -> None:

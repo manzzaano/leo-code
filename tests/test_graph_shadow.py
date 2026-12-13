@@ -40,3 +40,17 @@ def test_variable_local_llamada_tapa_a_la_funcion_del_modulo():
 
 def test_sin_sombra_la_clase_del_modulo_sigue_exacta():
     assert _run("        arg.real()\n") == {"arg.real"}
+
+
+def test_constructor_tapado_por_variable_local_va_por_nombre():
+    # x = arg() con `arg` parámetro: no es la clase `arg` del módulo
+    assert {"Mul.real", "Expr.real"} <= _run("        x = arg()\n        x.real()\n", "self, arg")
+
+
+def test_import_local_y_asignacion_del_mismo_nombre():
+    # `q` fuera del repo: antes daba [] y se perdían todos los destinos
+    g = _graph({"p/m.py": DEFS + "def f(p):\n    try:\n        from q import arg\n"
+                "    except ImportError:\n        arg = p.get()\n    arg.real()\n"})
+    caller = next(c for c in g.caps.values() if c.name == "f")
+    got = {(d.properties or {}).get("qualified") for _, ds in g._callees_of(caller) for d in ds}
+    assert {"Mul.real", "Expr.real"} <= got
