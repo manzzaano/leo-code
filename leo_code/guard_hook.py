@@ -440,5 +440,29 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def build_map_main(repo: str) -> int:
+    """`python -m leo_code.guard_hook --build-map <repo>`: el servidor lo lanza como proceso
+    hijo para que construir el mapa no sume memoria al suyo. Lee el índice de disco."""
+    from leo_code import engine
+    from leo_code.rag.indexer import Indexer
+    t = time.monotonic()
+    path = engine.repo_index_path(repo)
+    if not path.exists():
+        print(f"[leo-mcp] no index for {repo}", file=sys.stderr)
+        return 1
+    real_stdout, sys.stdout = sys.stdout, sys.stderr   # el indexer imprime al cargar
+    try:
+        idx = Indexer(hygiene=True)
+        idx.load(str(path))
+        caps = engine._repo_caps(idx, repo)
+        write_guard_map(repo, caps)
+    finally:
+        sys.stdout = real_stdout
+    _log("info", "guard map for %s: %d symbols in %.1fs", repo, len(caps), time.monotonic() - t)
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--build-map"] and len(sys.argv) == 3:
+        sys.exit(build_map_main(sys.argv[2]))
     sys.exit(main())

@@ -173,3 +173,18 @@ def test_mapa_de_otro_formato_o_con_otra_forma_cae_al_indice(motor, contenido):
     out = _edit(root / "core.py", root)
     assert out and "lonely_writer" in out["hookSpecificOutput"]["additionalContext"]
     assert "dependents" in out["systemMessage"], "camino en vivo, no el mapa"
+
+
+def test_el_servidor_construye_el_mapa_en_un_proceso_hijo(motor):
+    """Dentro del servidor subía su pico de memoria 150 MB en django (gate (f))."""
+    root = _repo(motor / "app")
+    engine.flush_index(str(root))
+    p = guard_hook.guard_map_path(str(root))
+    assert not p.exists()
+    engine._build_guard_map(str(root))
+    assert guard_hook._load_guard_map(str(root))["core.py:get_session"][0][0] == "lonely_writer"
+
+
+def test_build_map_main_sin_indice_falla_sin_escribir(motor):
+    assert guard_hook.build_map_main(str(motor / "nada")) == 1
+    assert not guard_hook.guard_map_path(str(motor / "nada")).exists()

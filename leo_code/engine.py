@@ -393,17 +393,23 @@ def ensure_guard_map(repo: str) -> None:
 
 
 def _build_guard_map(repo: str) -> None:
+    """En un proceso HIJO que lee el índice ya escrito en disco: dentro del servidor, copias
+    de las cápsulas + Guardian subían el pico de django de 476 a 619 MB (gate (f) de la
+    auditoría, ≤500 MB) y los ~9 s de CPU competían por el GIL con las tools."""
     import logging
+    import subprocess
     log = logging.getLogger("leo.engine")
     with _guard_map_lock:
         _guard_maps[repo] = (time.monotonic(), None)
-    with _index_lock:
-        caps = _repo_caps(_get_indexer(), repo)
-    t = time.monotonic()
+    kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE, "text": True, "timeout": 900,
+                "env": {**os.environ, "LEO_CACHE_DIR": str(_CACHE_DIR)}}
+    if os.name == "nt":
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        from leo_code.guard_hook import write_guard_map
-        write_guard_map(repo, caps)
-        log.info("guard map for %s: %d symbols in %.1fs", repo, len(caps), time.monotonic() - t)
+        out = subprocess.run([sys.executable, "-m", "leo_code.guard_hook", "--build-map", repo], **kw)
+        if out.returncode:
+            raise RuntimeError((out.stderr or "").strip()[-300:] or f"exit {out.returncode}")
     except Exception as e:   # caché: un fallo deja el hook en su camino sin mapa
         print(f"[leo-mcp] could not write the guard map: {e}", file=sys.stderr)
         log.warning("guard map for %s failed: %s", repo, e)
