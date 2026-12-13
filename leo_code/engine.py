@@ -242,7 +242,7 @@ def _warn_if_huge(repo: str, n: int) -> None:
 # Sube cuando cambia lo que el parser extrae (nuevas cápsulas, nuevas aristas): el índice
 # en disco se re-parsea solo por mtime, así que sin esto una caché vieja seguiría sirviendo
 # símbolos del parser anterior para siempre (p.ej. sin arrow functions ni atributos de clase).
-_INDEX_FORMAT = 16   # 16: métodos bajo `if TYPE_CHECKING` marcados (15: TS export decorado, ASI, ids)
+_INDEX_FORMAT = 17   # 17: `shadow` (variable local que tapa a una def del archivo); 16: métodos bajo `if TYPE_CHECKING` marcados (15: TS export decorado, ASI, ids)
 
 
 def repo_index_path(repo: str) -> Path:
