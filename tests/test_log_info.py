@@ -48,7 +48,8 @@ def test_el_aviso_del_hook_queda_en_el_log(rec, monkeypatch):
     assert any(m.startswith("warned: leo: f") for m in rec)
 
 
-def test_sin_indice_solo_en_debug(rec, monkeypatch, tmp_path):
+def test_sin_indice_queda_en_el_log(rec, monkeypatch, tmp_path):
+    """F4: cada edición de código deja rastro; sin índice, también (antes solo en debug)."""
     f = tmp_path / "a.py"
     f.write_text("def f():\n    return 1\n", encoding="utf-8")
     monkeypatch.setattr(engine, "_CACHE_DIR", tmp_path / "cache")
@@ -56,7 +57,16 @@ def test_sin_indice_solo_en_debug(rec, monkeypatch, tmp_path):
                "tool_input": {"file_path": str(f), "old_string": "return 1"}}
     monkeypatch.setenv("LEO_LOG_LEVEL", "INFO")
     assert guard_hook.run(payload, started=__import__("time").monotonic()) is None
-    assert not rec, "a nivel INFO una edición sin índice no escribe nada"
-    monkeypatch.setenv("LEO_LOG_LEVEL", "DEBUG")
-    guard_hook.run(payload, started=__import__("time").monotonic())
-    assert any("no index or guard map" in m for m in rec)
+    assert any("no index or guard map" in m and "leo-mcp index" in m for m in rec)
+
+
+def test_edicion_sin_nada_que_avisar_queda_en_el_log(rec, monkeypatch, tmp_path):
+    f = tmp_path / "a.py"
+    f.write_text("def f():\n    return 1\n", encoding="utf-8")
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(engine, "_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(guard_hook, "_load_guard_map", lambda repo: {})
+    payload = {"tool_name": "Edit", "cwd": str(tmp_path),
+               "tool_input": {"file_path": str(f), "old_string": "return 1"}}
+    assert guard_hook.run(payload, started=__import__("time").monotonic()) is None
+    assert any(m == "checked a.py: no untested callers (map)" for m in rec)

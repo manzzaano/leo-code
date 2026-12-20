@@ -264,12 +264,40 @@ _LAST_USED = "last-used"   # se toca al CARGAR: el mtime del índice marca el sy
 _TMP_MAX_AGE_S = 3600     # un .tmp más viejo no es de una escritura en curso (tardan segundos)
 
 
+_ORIGIN = "origin"   # ruta del repo del que sale el índice: el barrido mira si sigue existiendo
+
+
+def _note_origin(index_dir: Path, repo: str) -> None:
+    try:
+        f = index_dir / _ORIGIN
+        if not f.exists():
+            f.write_text(repo, encoding="utf-8")
+    except OSError:
+        pass   # caché: sin la nota, la carpeta solo se barre por antigüedad
+
+
+def _origin_gone(d: Path) -> bool:
+    """¿Ya no existe el repo del que salió este índice? (F5: copias y worktrees borrados
+    esperaban 60 días). Sin nota, la ruta guardada en el mapa del hook (índices de antes)."""
+    try:
+        repo = (d / _ORIGIN).read_text(encoding="utf-8").strip()
+    except OSError:
+        try:
+            import gzip
+            gm = next(d.glob("guard-map*.json.gz"), None)
+            repo = json.loads(gzip.decompress(gm.read_bytes())).get("repo", "") if gm else ""
+        except (OSError, ValueError, EOFError, AttributeError):
+            repo = ""
+    return bool(repo) and os.path.isabs(repo) and not os.path.exists(repo)
+
+
 def prune_cache(now: float | None = None) -> tuple[int, int]:
     """Barre la caché de índices (informe de uso 2026-12-09, F5: nada se borraba nunca; en
     un equipo de desarrollo, 170 de 182 MB eran formatos viejos). En cada carpeta de repo
     borra los índices de formatos ANTERIORES al actual (uno posterior puede ser de otra
     versión instalada a la vez) y, si nada en ella se tocó en _CACHE_MAX_AGE_DAYS, la carpeta
-    entera: copias, worktrees y temporales borrados no avisan. Es caché: se rehace sola.
+    entera: copias, worktrees y temporales borrados no avisan. También la de un repo que ya
+    no existe en disco (nota `origin`), sin esperar al plazo. Es caché: se rehace sola.
     Devuelve (archivos, carpetas) borrados."""
     import shutil
     root = _CACHE_DIR / "repos"
@@ -288,7 +316,8 @@ def prune_cache(now: float | None = None) -> tuple[int, int]:
                        or c.name == _LAST_USED for c in children):
                 continue   # no es una carpeta de índice de leo-mcp: no se toca
             newest = max((c.stat().st_mtime for c in children), default=d.stat().st_mtime)
-            if _CACHE_MAX_AGE_DAYS > 0 and now - newest > _CACHE_MAX_AGE_DAYS * 86400:
+            gone = _origin_gone(d)
+            if gone or (_CACHE_MAX_AGE_DAYS > 0 and now - newest > _CACHE_MAX_AGE_DAYS * 86400):
                 shutil.rmtree(d)
                 dirs += 1
                 continue
@@ -339,6 +368,7 @@ def _write_index(repo: str, path: Path, timer: bool = False) -> None:
         if items:   # si no, nada de este repo que cachear (repo vacío, o ya purgado)
             path.parent.mkdir(parents=True, exist_ok=True)
             idx.save(str(path), items=items)
+            _note_origin(path.parent, repo)
             if timer:   # escritura diferida = servidor vivo: el mapa del hook, en su hilo
                 schedule_guard_map(repo)
     except Exception as e:   # el índice en disco es una CACHÉ: fallar al escribirla
@@ -486,6 +516,7 @@ def ensure_structural(repo: str) -> dict | None:
                 action = "load"
                 try:   # uso sin cambios: que el barrido de la caché no la dé por abandonada
                     (path.parent / _LAST_USED).touch()
+                    _note_origin(path.parent, repo)
                 except OSError:
                     pass
             except Exception:

@@ -351,13 +351,17 @@ def run(payload: dict, started: float) -> dict | None:
             continue   # fuera de este repo
         if _is_test_path(rel):
             return None   # un test: nada que romper (ruta en el repo: el repo puede vivir bajo `test/`)
+        # F4 (informe de uso 09/12): 660 ediciones sin rastro; no se distinguía «nada que
+        # avisar» de «sin índice». Cada edición de código deja una línea a nivel info.
         gmap = _load_guard_map(repo)
         if gmap is not None:
             found = _from_map(gmap, path, _line_of(path, old) if old else None, repo)
+            if not found:
+                _log("info", "checked %s: no untested callers (map)", rel.as_posix())
             return _output(found) if found else None
         if _index_exists(repo):
             return _from_index(repo, path, old, started)
-    _log("debug", "no index or guard map for %s (tried %s)", path, repos)
+    _log("info", "no index or guard map for %s (tried %s): run leo-mcp index", path, repos)
     return None
 
 
@@ -396,9 +400,11 @@ def _output(found: tuple[str, str]) -> dict:
 def _from_index(repo: str, path: Path, old: str | None, started: float) -> dict | None:
     """Camino sin mapa (índice de una versión anterior): carga el índice entero, con tope."""
     if time.monotonic() - started > _DEADLINE_S:
+        _log("info", "skipped %s: out of time before loading the index", path)
         return None
     caps = _load_caps(repo)
     if not caps:
+        _log("info", "skipped %s: index too big for the hook and no guard map yet", path)
         return None
     from leo_code import engine
     caps = _fresh(caps, path, engine.repo_index_path(repo).stat().st_mtime)
@@ -406,8 +412,11 @@ def _from_index(repo: str, path: Path, old: str | None, started: float) -> dict 
     line = _line_of(path, old) if old else None
     symbols = _symbols_at(caps, path, line)
     if not symbols or time.monotonic() - started > _DEADLINE_S:
+        _log("info", "checked %s: %s", path, "no symbol at the edit" if not symbols else "out of time")
         return None
     found = _report(caps, symbols, repo, started)
+    if not found:
+        _log("info", "checked %s: no untested callers (index)", path)
     return _output(found) if found else None
 
 

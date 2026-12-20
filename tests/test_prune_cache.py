@@ -125,3 +125,36 @@ def test_un_archivo_que_desaparece_a_medias_no_corta_el_barrido(cache, monkeypat
     monkeypatch.setattr(type(roto), "unlink", falla)
     assert engine.prune_cache() == (2, 0)
     assert not otro.exists() and not viejo.exists()
+
+
+def test_borra_el_indice_de_un_repo_que_ya_no_existe(cache, tmp_path):
+    """F5: copias y worktrees borrados esperaban 60 días; ahora se van en el barrido siguiente."""
+    import gzip
+    import json
+    vivo = tmp_path / "repo-vivo"
+    vivo.mkdir()
+    cur = f"index-v{engine._INDEX_FORMAT}.json.gz"
+    queda = _f(cache / "vivo-11111111" / cur)
+    (queda.parent / "origin").write_text(str(vivo), encoding="utf-8")
+    borrado = _f(cache / "copia-22222222" / cur)
+    (borrado.parent / "origin").write_text(str(tmp_path / "ya-no-esta"), encoding="utf-8")
+    viejo = _f(cache / "antiguo-33333333" / cur)   # índice de antes de la nota: el mapa lo dice
+    (viejo.parent / "guard-map-v1.json.gz").write_bytes(
+        gzip.compress(json.dumps({"repo": str(tmp_path / "tampoco")}).encode()))
+    sin_nota = _f(cache / "sin-nota-44444444" / cur)
+    assert engine.prune_cache() == (0, 2)
+    assert queda.exists() and sin_nota.exists()
+    assert not borrado.parent.exists() and not viejo.parent.exists()
+
+
+def test_escribir_el_indice_anota_su_origen(cache, tmp_path, monkeypatch):
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "a.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    for attr in ("_structural_at", "_generation", "_synced_at", "_save_timers"):
+        monkeypatch.setattr(engine, attr, {})
+    monkeypatch.setattr(engine, "_indexer", None)
+    monkeypatch.setattr(engine, "_SAVE_DEBOUNCE_S", 0.0)
+    monkeypatch.setattr(engine, "_WATCH", False)
+    engine.ensure_structural(str(repo))
+    assert (engine.repo_index_path(str(repo)).parent / "origin").read_text(encoding="utf-8") == str(repo)
