@@ -113,7 +113,11 @@ def cmd_index(args) -> int:
     if not os.path.isdir(repo):
         print(f"not a directory: {repo}", file=sys.stderr)
         return 2
-    stats = _quiet_index(repo)
+    try:
+        stats = _quiet_index(repo)
+    except ValueError as e:   # carpeta sin git demasiado grande: el mensaje dice qué hacer
+        print(str(e), file=sys.stderr)
+        return 2
     caps = engine._repo_caps(engine._get_indexer(), repo)
     if not caps:
         print(f"No indexable source files found in {repo}.")
@@ -216,7 +220,7 @@ def cmd_doctor(args) -> int:
     idx_path = engine.repo_index_path(repo)
     row("repo", None, f"{repo} - " + ("indexed" if idx_path.exists() else "not indexed yet (run: leo-mcp index)"))
     if util.find_spec("sentence_transformers") and not engine.SEMANTIC:
-        row("note", None, "semantic packages installed but LEO_SEMANTIC=0")
+        row("note", None, "semantic packages installed but off (set LEO_SEMANTIC=1 to use them)")
 
     launch = " ".join(_launch())
     print("\nAdd leo-mcp to your agent:")

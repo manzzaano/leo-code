@@ -9,6 +9,20 @@ _MAX_BYTES = 5 * 1024 * 1024  # 5 MB
 _BACKUP_COUNT = 2
 
 
+class _SharedRotatingFileHandler(RotatingFileHandler):
+    """Varios procesos escriben este log (servidor, su hijo, el hook en cada edición, el mapa).
+    En Windows no se puede renombrar un fichero que otro tiene abierto: la rotación fallaba,
+    el registro se perdía y lo mismo en cada uno de después (log mudo a partir de 5 MB).
+    Si no se puede rotar, se sigue escribiendo en el mismo fichero y se reintenta luego."""
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except OSError:
+            if self.stream is None:
+                self.stream = self._open()
+
+
 def setup_logging(repo: str | None = None, level: str | None = None,
                   log_dir: str | Path | None = None) -> Path:
     """Configura el logger raiz "leo" con un RotatingFileHandler. Idempotente.
@@ -32,7 +46,7 @@ def setup_logging(repo: str | None = None, level: str | None = None,
         return log_file
 
     log_dir.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(log_file, maxBytes=_MAX_BYTES, backupCount=_BACKUP_COUNT, encoding="utf-8")
+    handler = _SharedRotatingFileHandler(log_file, maxBytes=_MAX_BYTES, backupCount=_BACKUP_COUNT, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
 
     logger.addHandler(handler)

@@ -144,11 +144,24 @@ class Indexer:
                 return [p for p in paths if p.is_file()]
         except (OSError, subprocess.TimeoutExpired):
             pass
+        # Sin git (carpeta con un manifiesto suelto, o repo_path a una carpeta de trabajo): un
+        # repo anidado es otro proyecto, como para git ls-files, y no se entra (F2, informe de
+        # uso 09/12: `Trabajo` con 7 copias de un repo dentro, 21.619 .py, gigas por sesión).
         skip = self._SKIP_DIRS | self._PRODUCT_SKIP_DIRS
+        try:
+            cap = int(os.getenv("LEO_MAX_WALK_FILES") or 50000)
+        except ValueError:   # valor mal escrito: el tope por defecto, no un error opaco en cada walk
+            cap = 50000
         files = []
         for root, dirs, names in os.walk(repo):
-            dirs[:] = [d for d in dirs if d not in skip and not d.endswith(".egg-info")]
+            dirs[:] = [d for d in dirs if d not in skip and not d.endswith(".egg-info")
+                       and not os.path.exists(os.path.join(root, d, ".git"))]
             files.extend(Path(root) / n for n in names)
+            if cap and len(files) > cap:
+                raise ValueError(
+                    f"{repo} is not a git repository and has more than {cap:,} files, so it is "
+                    "not indexed. Pass repo_path with the project folder inside it "
+                    "(or raise LEO_MAX_WALK_FILES).")
         return files
 
     def _is_junk(self, path: Path) -> bool:
@@ -183,7 +196,10 @@ class Indexer:
         # mismo repo (duplicados) ni conservar rutas absolutas ya inexistentes
         # (repo movido/renombrado — quedaban como símbolos fantasma en retrieval).
         # Cápsulas de OTROS repos vivos se conservan: el Indexer es multi-repo.
-        # Se purga ANTES de descubrir: un repo vaciado debe quedar con 0 cápsulas.
+        # Se purga aunque no haya archivos: un repo vaciado debe quedar con 0 cápsulas. Pero
+        # se descubre ANTES: si el descubrimiento falla (carpeta sin git que pasa del tope),
+        # lo ya indexado de ese repo se queda.
+        files = self._discover_files(repo_path, languages)
         repo_abs = os.path.abspath(repo_path)
         with self._capsules_lock:
             self._capsules = {
@@ -194,7 +210,6 @@ class Indexer:
         for fp in [fp for fp in self._file_sig if _under(fp, repo_abs)]:
             self._file_sig.pop(fp, None)
 
-        files = self._discover_files(repo_path, languages)
         repo = Path(repo_path)
 
         if not files:

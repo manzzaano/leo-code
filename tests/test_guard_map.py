@@ -200,7 +200,7 @@ def test_el_servidor_construye_el_mapa_en_un_proceso_hijo(motor):
     import unittest.mock
     with unittest.mock.patch.object(subprocess, "run", run):
         engine._build_guard_map(str(root))
-    assert lanzados and lanzados[0][1:4] == ["-m", "leo_code.guard_hook", "--build-map"]
+    assert lanzados and lanzados[0][1:5] == ["-P", "-m", "leo_code.guard_hook", "--build-map"]
     assert guard_hook._load_guard_map(str(root))["core.py:get_session"][0][0] == "lonely_writer"
 
 
@@ -227,3 +227,28 @@ def test_build_map_main_sin_indice_falla_sin_escribir(motor):
     assert guard_hook.build_map_main(str(motor / "nada")) == 1
     assert not guard_hook.guard_map_path(str(motor / "nada")).exists()
 
+
+
+def test_build_map_main_uno_a_la_vez_y_nada_si_ya_esta_al_dia(motor, monkeypatch):
+    """F1: varias sesiones del mismo repo lanzaban cada una su hijo (~470 MB en django)."""
+    root = _repo(motor / "app")
+    mp = guard_hook.guard_map_path(str(root))
+    hechos = []
+    real = guard_hook.write_guard_map
+    monkeypatch.setattr(guard_hook, "write_guard_map", lambda *a, **k: hechos.append(1) or real(*a, **k))
+    lock = mp.with_suffix(".building")
+    lock.write_text("")                                  # otro proceso construyéndolo
+    assert guard_hook.build_map_main(str(root)) == 0 and not hechos and not mp.exists()
+    old = time.time() - guard_hook._BUILD_LOCK_MAX_S - 1  # candado de un proceso muerto
+    import os
+    os.utime(lock, (old, old))
+    assert guard_hook.build_map_main(str(root)) == 0 and hechos == [1] and mp.exists()
+    assert not lock.exists()
+    assert guard_hook.build_map_main(str(root)) == 0 and hechos == [1]   # ya al día: no carga nada
+
+
+def test_build_map_sin_copias_da_el_mismo_mapa(motor):
+    root = _repo(motor / "app")
+    caps = _caps(root)
+    assert guard_hook.build_guard_map(caps, str(root)) == guard_hook.build_guard_map(
+        list(guard_hook._detached(caps).values()), str(root), detach=False)

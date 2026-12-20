@@ -150,16 +150,17 @@ def _detached(caps: list) -> dict:
     return out
 
 
-def build_guard_map(caps: list, repo: str) -> dict:
+def build_guard_map(caps: list, repo: str, detach: bool = True) -> dict:
     """{"ruta/rel.py:Qual": [[qual, tipo, ruta, línea], ...]}: solo las definiciones con
-    algún llamador directo sin test, con la misma regla que el aviso en vivo."""
+    algún llamador directo sin test, con la misma regla que el aviso en vivo. detach=False
+    cuando las cápsulas son solo de quien llama (el proceso de --build-map): una copia menos."""
     from leo_code.core.boundary import link_http_edges
     from leo_code.core.graphquery import _qual
     from leo_code.core.guardian import Guardian
 
-    by_id = _detached(caps)
+    by_id = _detached(caps) if detach else {c.id: c for c in caps}
     link_http_edges(by_id)
-    guard = Guardian(by_id, repo)
+    guard = Guardian(by_id, repo, copy=detach)
     out: dict[str, list] = {}
     for cap in by_id.values():
         if not guard.gq._is_def(cap) or guard._is_test(cap, guard._root):
@@ -174,13 +175,14 @@ def build_guard_map(caps: list, repo: str) -> dict:
     return out
 
 
-def write_guard_map(repo: str, caps: list) -> Path | None:
+def write_guard_map(repo: str, caps: list, detach: bool = True) -> Path | None:
     """Calcula y escribe el mapa de forma atómica. None si no hay nada que escribir."""
     import gzip
     if not caps:
         return None
     from leo_code import engine
-    data = {"repo": repo, "index_format": engine._INDEX_FORMAT, "map": build_guard_map(caps, repo)}
+    data = {"repo": repo, "index_format": engine._INDEX_FORMAT,
+            "map": build_guard_map(caps, repo, detach)}
     path = guard_map_path(repo)
     path.parent.mkdir(parents=True, exist_ok=True)
     import threading
@@ -349,13 +351,17 @@ def run(payload: dict, started: float) -> dict | None:
             continue   # fuera de este repo
         if _is_test_path(rel):
             return None   # un test: nada que romper (ruta en el repo: el repo puede vivir bajo `test/`)
+        # F4 (informe de uso 09/12): 660 ediciones sin rastro; no se distinguía «nada que
+        # avisar» de «sin índice». Cada edición de código deja una línea a nivel info.
         gmap = _load_guard_map(repo)
         if gmap is not None:
             found = _from_map(gmap, path, _line_of(path, old) if old else None, repo)
+            if not found:
+                _log("info", "checked %s: no untested callers (map)", rel.as_posix())
             return _output(found) if found else None
         if _index_exists(repo):
             return _from_index(repo, path, old, started)
-    _log("debug", "no index or guard map for %s (tried %s)", path, repos)
+    _log("info", "no index or guard map for %s (tried %s): run leo-mcp index", path, repos)
     return None
 
 
@@ -394,9 +400,11 @@ def _output(found: tuple[str, str]) -> dict:
 def _from_index(repo: str, path: Path, old: str | None, started: float) -> dict | None:
     """Camino sin mapa (índice de una versión anterior): carga el índice entero, con tope."""
     if time.monotonic() - started > _DEADLINE_S:
+        _log("info", "skipped %s: out of time before loading the index", path)
         return None
     caps = _load_caps(repo)
     if not caps:
+        _log("info", "skipped %s: index too big for the hook and no guard map yet", path)
         return None
     from leo_code import engine
     caps = _fresh(caps, path, engine.repo_index_path(repo).stat().st_mtime)
@@ -404,8 +412,11 @@ def _from_index(repo: str, path: Path, old: str | None, started: float) -> dict 
     line = _line_of(path, old) if old else None
     symbols = _symbols_at(caps, path, line)
     if not symbols or time.monotonic() - started > _DEADLINE_S:
+        _log("info", "checked %s: %s", path, "no symbol at the edit" if not symbols else "out of time")
         return None
     found = _report(caps, symbols, repo, started)
+    if not found:
+        _log("info", "checked %s: no untested callers (index)", path)
     return _output(found) if found else None
 
 
@@ -450,16 +461,81 @@ def build_map_main(repo: str) -> int:
     if not path.exists():
         print(f"no index for {repo}", file=sys.stderr)   # el servidor lo antepone con su prefijo
         return 1
-    real_stdout, sys.stdout = sys.stdout, sys.stderr   # el indexer imprime al cargar
+    # Varias sesiones en el mismo repo agendan cada una su mapa, y cada hijo carga el índice
+    # entero (~470 MB en django): uno a la vez por repo en todo el equipo, y ninguno si otro
+    # ya lo dejó al día.
+    lock = guard_map_path(repo).with_suffix(".building")
+    if not _take_lock(lock):
+        _log("info", "guard map for %s: another process is building it", repo)
+        return 0
     try:
-        idx = Indexer(hygiene=True)
-        idx.load(str(path))
-        caps = engine._repo_caps(idx, repo)
-        write_guard_map(repo, caps)
+        if _map_fresh(repo, path):
+            _log("info", "guard map for %s: already up to date", repo)
+            return 0
+        real_stdout, sys.stdout = sys.stdout, sys.stderr   # el indexer imprime al cargar
+        try:
+            idx = Indexer(hygiene=True)
+            idx.load(str(path))
+            caps = engine._repo_caps(idx, repo)
+            del idx
+            write_guard_map(repo, caps, detach=False)
+        finally:
+            sys.stdout = real_stdout
     finally:
-        sys.stdout = real_stdout
+        _drop_lock(lock)
     _log("info", "guard map for %s: %d symbols in %.1fs", repo, len(caps), time.monotonic() - t)
     return 0
+
+
+def _token() -> str:
+    import threading
+    return f"{os.getpid()}-{threading.get_ident()}"
+
+
+def _take_lock(lock: Path) -> bool:
+    """Candado entre procesos con dueño. Uno de más de _BUILD_LOCK_MAX_S es de un proceso que
+    murió: se sustituye de forma atómica y gana quien lo lea como suyo después (si dos lo ven
+    viejo a la vez, uno se retira)."""
+    me = _token()
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, me.encode())
+        os.close(fd)
+        return True
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    try:
+        if time.time() - lock.stat().st_mtime <= _BUILD_LOCK_MAX_S:
+            return False
+        tmp = lock.with_suffix(f".building{me}")
+        tmp.write_text(me, encoding="utf-8")
+        os.replace(tmp, lock)
+        time.sleep(0.05)   # deja que otro que lo viera viejo a la vez escriba el suyo
+        return lock.read_text(encoding="utf-8") == me
+    except OSError:
+        return False
+
+
+def _drop_lock(lock: Path) -> None:
+    """Solo lo borra su dueño: uno que se quedó el candado por viejo no pierde el suyo."""
+    try:
+        if lock.read_text(encoding="utf-8") == _token():
+            lock.unlink()
+    except OSError:
+        pass
+
+
+_BUILD_LOCK_MAX_S = 900   # el servidor da 900 s al hijo: un candado más viejo es de uno muerto
+
+
+def _map_fresh(repo: str, index_path: Path) -> bool:
+    try:
+        return guard_map_path(repo).stat().st_mtime >= index_path.stat().st_mtime
+    except OSError:
+        return False
 
 
 if __name__ == "__main__":
