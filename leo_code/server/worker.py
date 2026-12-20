@@ -25,8 +25,11 @@ def serve(inp, out) -> None:
     for line in inp:
         if not line.strip():
             continue
-        req = json.loads(line)
-        tool, args = req.get("tool"), req.get("args") or {}
+        try:
+            req = json.loads(line)
+            tool, args = req.get("tool"), req.get("args") or {}
+        except (ValueError, AttributeError):   # solo el servidor escribe aquí; aun así, no morir
+            tool, args = None, {}
         ok, text = True, ""
         if tool == "__exit__":
             break

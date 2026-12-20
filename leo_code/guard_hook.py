@@ -465,20 +465,9 @@ def build_map_main(repo: str) -> int:
     # entero (~470 MB en django): uno a la vez por repo en todo el equipo, y ninguno si otro
     # ya lo dejó al día.
     lock = guard_map_path(repo).with_suffix(".building")
-    try:
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        try:
-            stale = time.time() - lock.stat().st_mtime > _BUILD_LOCK_MAX_S
-        except OSError:
-            stale = True
-        if not stale:
-            _log("info", "guard map for %s: another process is building it", repo)
-            return 0
-        lock.unlink(missing_ok=True)   # de un proceso que murió a medias
-        return build_map_main(repo)
-    os.close(fd)
+    if not _take_lock(lock):
+        _log("info", "guard map for %s: another process is building it", repo)
+        return 0
     try:
         if _map_fresh(repo, path):
             _log("info", "guard map for %s: already up to date", repo)
@@ -493,9 +482,50 @@ def build_map_main(repo: str) -> int:
         finally:
             sys.stdout = real_stdout
     finally:
-        lock.unlink(missing_ok=True)
+        _drop_lock(lock)
     _log("info", "guard map for %s: %d symbols in %.1fs", repo, len(caps), time.monotonic() - t)
     return 0
+
+
+def _token() -> str:
+    import threading
+    return f"{os.getpid()}-{threading.get_ident()}"
+
+
+def _take_lock(lock: Path) -> bool:
+    """Candado entre procesos con dueño. Uno de más de _BUILD_LOCK_MAX_S es de un proceso que
+    murió: se sustituye de forma atómica y gana quien lo lea como suyo después (si dos lo ven
+    viejo a la vez, uno se retira)."""
+    me = _token()
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, me.encode())
+        os.close(fd)
+        return True
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    try:
+        if time.time() - lock.stat().st_mtime <= _BUILD_LOCK_MAX_S:
+            return False
+        tmp = lock.with_suffix(f".building{me}")
+        tmp.write_text(me, encoding="utf-8")
+        os.replace(tmp, lock)
+        time.sleep(0.05)   # deja que otro que lo viera viejo a la vez escriba el suyo
+        return lock.read_text(encoding="utf-8") == me
+    except OSError:
+        return False
+
+
+def _drop_lock(lock: Path) -> None:
+    """Solo lo borra su dueño: uno que se quedó el candado por viejo no pierde el suyo."""
+    try:
+        if lock.read_text(encoding="utf-8") == _token():
+            lock.unlink()
+    except OSError:
+        pass
 
 
 _BUILD_LOCK_MAX_S = 900   # el servidor da 900 s al hijo: un candado más viejo es de uno muerto

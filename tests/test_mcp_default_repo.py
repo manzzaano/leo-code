@@ -149,3 +149,23 @@ def test_dentro_de_un_repo_git_los_repos_anidados_tampoco_entran(tmp_path):
     subprocess.run(["git", "init", "-q", str(outer)], check=True)
     subprocess.run(["git", "init", "-q", str(outer / "t" / "anidado")], check=True)
     assert _files(outer / "t") == {"propio.py"}
+
+
+def test_si_el_descubrimiento_falla_el_indice_del_repo_se_queda(tmp_path, monkeypatch):
+    from leo_code.rag.indexer import Indexer
+    idx = Indexer(hygiene=True)
+    for i in range(3):
+        _py(tmp_path / "r" / f"m{i}.py")
+    idx.build(str(tmp_path / "r"))
+    antes = len(idx.get_capsules())
+    _py(tmp_path / "r" / "m9.py")
+    monkeypatch.setenv("LEO_MAX_WALK_FILES", "2")
+    with pytest.raises(ValueError):
+        idx.build(str(tmp_path / "r"))
+    assert antes and len(idx.get_capsules()) == antes
+
+
+def test_tope_mal_escrito_usa_el_de_por_defecto(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEO_MAX_WALK_FILES", "abc")
+    _py(tmp_path / "s" / "a.py")
+    assert _files(tmp_path / "s") == {"a.py"}

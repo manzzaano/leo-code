@@ -464,49 +464,80 @@ def _get_context(args: dict) -> str:
     return _relativize(header + ctx + sources + footer, repo)
 
 
+def _child_env() -> dict:
+    """Entorno de un hijo `python -P -m leo_code...`: con -P el cwd no entra en sys.path, así
+    que se añade la carpeta del paquete (un checkout sin instalar también lo encuentra)."""
+    import leo_code
+    root = os.path.dirname(os.path.dirname(os.path.abspath(leo_code.__file__)))
+    old = os.environ.get("PYTHONPATH")
+    return {**os.environ, "PYTHONPATH": root + (os.pathsep + old if old else "")}
+
+
 class _Worker:
     """El proceso hijo (leo_code.server.worker) que hace el trabajo pesado: el servidor se
     queda en ~65 MB y la memoria del índice vuelve al sistema cuando el hijo sale por
-    inactividad (F1). Una llamada a la vez; si el hijo muere, se relanza una vez."""
+    inactividad (F1). Una llamada a la vez; si el hijo muere, se relanza una vez; si se
+    cuelga más de LEO_CALL_TIMEOUT_S, se mata (sin reintento: volvería a colgarse)."""
 
-    def __init__(self, idle_s: float):
+    def __init__(self, idle_s: float, timeout_s: float = 900.0):
         self.idle_s = idle_s
+        self.timeout_s = timeout_s
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
         self.last = time.monotonic()
         self.mem: int | None = None
+        self.timed_out = False
+
+    def _kill(self, p: subprocess.Popen) -> None:
+        self.timed_out = True
+        p.kill()
 
     def _send(self, tool: str, args: dict) -> dict | None:
         if self.proc is None or self.proc.poll() is not None:
             # -P: sin el cwd (el repo del usuario, quizá un clon ajeno) delante en sys.path,
             # un `json.py` suyo taparía la stdlib dentro del hijo
             self.proc = subprocess.Popen([sys.executable, "-P", "-m", "leo_code.server.worker"],
-                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         env=_child_env())
             log.info("worker started · pid %d", self.proc.pid)
+        p = self.proc
+        watchdog = threading.Timer(self.timeout_s, self._kill, args=(p,))
+        watchdog.daemon = True
+        watchdog.start()
         try:
-            self.proc.stdin.write((json.dumps({"tool": tool, "args": args}) + "\n").encode())
-            self.proc.stdin.flush()
-            line = self.proc.stdout.readline()
-        except OSError:
-            line = b""
-        if not line:
-            log.warning("worker pid %d exited (code %s)", self.proc.pid, self.proc.wait())
+            p.stdin.write((json.dumps({"tool": tool, "args": args}) + "\n").encode())
+            p.stdin.flush()
+            resp = json.loads(p.stdout.readline())   # vacía o cortada: el hijo murió
+            self.mem = resp.get("mem")
+            return resp
+        except (OSError, ValueError):
+            p.kill()
+            log.warning("worker pid %d exited (code %s)%s", p.pid, p.wait(),
+                        " after the call timeout" if self.timed_out else "")
             self.proc = None
             return None
-        resp = json.loads(line)
-        self.mem = resp.get("mem")
-        return resp
+        finally:
+            watchdog.cancel()
 
     def call(self, tool: str, args: dict) -> tuple[bool, str]:
         with self.lock:
-            resp = self._send(tool, args) or self._send(tool, args)   # se relanza una vez
+            self.timed_out = False
+            resp = self._send(tool, args)
+            if resp is None and not self.timed_out:
+                resp = self._send(tool, args)   # se relanza una vez
             self.last = time.monotonic()
+            timed_out = self.timed_out
         if resp is None:
+            if timed_out:
+                return False, (f"leo-mcp: the call took more than {self.timeout_s:.0f} s and was "
+                               "stopped; the next call starts a fresh worker.")
             return False, "leo-mcp: the worker process exited twice in a row; see the leo-mcp log."
         return resp["ok"], resp["text"]
 
-    def stop(self, reason: str) -> None:
+    def stop(self, reason: str, idle_only: bool = False) -> None:
         with self.lock:
+            if idle_only and time.monotonic() - self.last < self.idle_s:
+                return   # entró una llamada entre la comprobación y el lock
             p, self.proc = self.proc, None
             if p is None or p.poll() is not None:
                 return
@@ -516,6 +547,8 @@ class _Worker:
                 p.wait(timeout=30)   # escribe el índice pendiente: django ~2 s
             except (OSError, subprocess.TimeoutExpired):
                 p.kill()
+            finally:
+                p.stdout.close()
             log.info("worker pid %d stopped (%s) · freed ~%s MB", p.pid, reason, self.mem)
 
     def reap(self) -> None:
@@ -525,7 +558,7 @@ class _Worker:
             if self.proc is not None and time.monotonic() - self.last >= self.idle_s:
                 if self.lock.acquire(blocking=False):   # con una llamada en curso no está inactivo
                     self.lock.release()
-                    self.stop(f"{self.idle_s:.0f} s idle")
+                    self.stop(f"{self.idle_s:.0f} s idle", idle_only=True)
 
 
 _worker: _Worker | None = None   # lo crea main(); sin él (tests, LEO_WORKER=0) todo va en proceso
@@ -687,7 +720,8 @@ async def main():
         import faulthandler
         faulthandler.dump_traceback_later(60, repeat=True, file=sys.stderr)
     if os.getenv("LEO_WORKER", "1") != "0":
-        _worker = _Worker(float(os.getenv("LEO_IDLE_EXIT_S", "600") or 0))
+        _worker = _Worker(float(os.getenv("LEO_IDLE_EXIT_S", "600") or 0),
+                          float(os.getenv("LEO_CALL_TIMEOUT_S", "900") or 900))
     else:
         _preload_native(repo)
     # El canal MCP usa stdout y el indexer y otras libs hacen print() desde otros threads.

@@ -288,7 +288,10 @@ def _origin_gone(d: Path) -> bool:
             repo = json.loads(gzip.decompress(gm.read_bytes())).get("repo", "") if gm else ""
         except (OSError, ValueError, EOFError, AttributeError):
             repo = ""
-    return bool(repo) and os.path.isabs(repo) and not os.path.exists(repo)
+    # Solo si la carpeta que lo contiene sigue ahí: una unidad de red o un USB desmontados, o
+    # WSL apagado, no son un repo borrado (sería caché perdida, pero sin motivo).
+    return (bool(repo) and os.path.isabs(repo) and not os.path.exists(repo)
+            and os.path.isdir(os.path.dirname(repo)))
 
 
 def prune_cache(now: float | None = None) -> tuple[int, int]:
