@@ -47,7 +47,7 @@ leo-mcp gives you this repository's real call graph, parsed from the AST (full A
 - Before changing a function's signature or behavior, run graph op=guard on it.
 - The graph is static: calls through WebSockets, subprocesses, queues, reflection or string-built dispatch are not edges.
 - who_calls and impact count calls only: a function used as a value (callback, dict entry) or as a decorator can show no callers. guard also counts Python references to it by name (not decorators, not TS/JS), so "no results" is not proof that nothing uses it.
-- If the user asks to update, upgrade or reinstall leo-mcp, run `leo-mcp update` in a terminal: it detects how leo-mcp was installed and does the right thing."""
+- If the user asks to update, upgrade or reinstall leo-mcp, run `leo-mcp update` in a terminal: it detects how leo-mcp was installed and does the right thing (if `leo-mcp` is not on PATH, `"{python}" -m leo_code.cli update`).""".replace("{python}", sys.executable)
 
 _REPO_PROP = {"repo_path": {"type": "string",
                             "description": "Repository root. Defaults to the project the server was started in."}}

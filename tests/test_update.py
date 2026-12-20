@@ -60,7 +60,7 @@ def test_comando_segun_la_instalacion(monkeypatch):
     assert update.update_command("uv") == "leo-mcp update"
     assert update.update_command("dev") == "git pull"
     assert "uv tool install leo-mcp@latest" in update.update_command("ephemeral")
-    monkeypatch.setattr(update.os, "name", "nt")
+    # pip: el venv puede no estar activado, y en Windows el .exe no se deja reemplazar
     assert update.update_command("pip").endswith("-m leo_code.cli update")
 
 
@@ -85,9 +85,76 @@ def test_uv_actualiza_en_el_sitio_no_recrea_el_entorno(monkeypatch, capsys):
     assert f"{__version__} -> {_mayor()}" in out
 
 
-def test_pipx_en_el_sitio(monkeypatch, capsys):
+def test_pipx_en_el_sitio_sin_flags_que_uv_no_acepta(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(update.sys, "prefix", str(tmp_path / "venvs" / "leo-mcp"))
     _, corridos, _ = _run(monkeypatch, "pipx", capsys)
-    assert corridos[0][1:3] == ["runpip", "leo-mcp"]
+    assert corridos[0][1:3] == ["runpip", "leo-mcp"] and "--upgrade-strategy" not in corridos[0]
+
+
+def test_venv_sin_pip_usa_uv_pip(monkeypatch, capsys):
+    monkeypatch.setattr(update, "_has_pip", lambda: False)
+    _, corridos, _ = _run(monkeypatch, "pip", capsys)
+    assert corridos[0][:3] == ["/bin/uv", "pip", "install"]
+
+
+def test_detecta_la_instalacion_sin_subprocesos(monkeypatch, tmp_path):
+    monkeypatch.setattr(update, "_outside_site", lambda: None)
+    monkeypatch.setattr(update.sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(update.subprocess, "run", lambda *a, **k: pytest.fail("subproceso"))
+    monkeypatch.setattr("leo_code.cli._ephemeral", lambda exe: False)
+    assert update.install_method() == "pip"
+    (tmp_path / "pipx_metadata.json").write_text("{}")
+    assert update.install_method() == "pipx"
+    (tmp_path / "uv-receipt.toml").write_text("[tool]")
+    assert update.install_method() == "uv"     # aunque uv no esté en el PATH
+
+
+def test_copia_suelta_no_se_confunde_con_un_checkout(monkeypatch, tmp_path):
+    monkeypatch.setattr(update, "_outside_site", lambda: str(tmp_path))
+    assert update.install_method() == "path"
+    (tmp_path / ".git").mkdir()
+    assert update.install_method() == "dev"
+
+
+def test_quita_la_version_fija_del_recibo_de_uv(monkeypatch, tmp_path, capsys):
+    rc = tmp_path / "uv-receipt.toml"
+    rc.write_text('[tool]\nrequirements = [{ name = "leo-mcp", specifier = "==0.5.2" }]\n')
+    monkeypatch.setattr(update.sys, "prefix", str(tmp_path))
+    _run(monkeypatch, "uv", capsys)
+    assert 'requirements = [{ name = "leo-mcp" }]' in rc.read_text()
+
+
+def test_sin_red_check_no_dice_que_es_la_ultima(monkeypatch, capsys):
+    def caida(timeout=3.0):
+        raise OSError("sin red")
+    monkeypatch.setattr(update, "_fetch_latest", caida)
+    assert update.cmd_update(Namespace(check=True)) == 1
+    assert "Could not reach PyPI" in capsys.readouterr().out
+
+
+def test_si_no_sube_no_dice_que_es_la_ultima(monkeypatch, capsys):
+    monkeypatch.setattr(update, "install_method", lambda: "uv")
+    code, _, out = _run(monkeypatch, "uv", capsys)
+    monkeypatch.setattr(update, "_installed_version", lambda: __version__)
+    code = update.cmd_update(Namespace(check=False))
+    out = capsys.readouterr().out
+    assert code == 1 and "still" in out and "already the latest" not in out
+
+
+def test_exe_en_uso_se_detecta_sin_moverlo(monkeypatch, tmp_path):
+    import builtins
+    monkeypatch.setattr(update.os, "name", "nt")
+    exe = tmp_path / "leo-mcp.exe"
+    exe.write_bytes(b"MZ")
+    monkeypatch.setattr("sysconfig.get_path", lambda name: str(tmp_path))
+    real_open = builtins.open
+    def ocupado(path, *a, **k):
+        if str(path) == str(exe):
+            raise PermissionError(32, "en uso")
+        return real_open(path, *a, **k)
+    monkeypatch.setattr(builtins, "open", ocupado)
+    assert update._busy_launchers() == ["leo-mcp.exe"]
+    assert exe.exists() and not list(tmp_path.glob("*.probe"))
 
 
 def test_pip_con_el_exe_en_uso_no_toca_nada(monkeypatch, capsys):

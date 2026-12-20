@@ -12,6 +12,12 @@ if ! command -v uv >/dev/null 2>&1; then
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
+# the old package name (leo-code) owns the same commands: uv refuses to install over it
+if uv tool list 2>/dev/null | grep -q '^leo-code '; then
+    uv tool uninstall leo-code
+fi
+
+export PATH="$HOME/.local/bin:$PATH"
 if uv tool list 2>/dev/null | grep -q '^leo-mcp '; then
     echo "> leo-mcp is installed: updating..."
     leo-mcp update

@@ -11,12 +11,18 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
 }
 
+# the old package name (leo-code) owns the same commands: uv refuses to install over it
+if (uv tool list 2>$null | Select-String -Pattern '^leo-code ' -Quiet) { uv tool uninstall leo-code }
+
+$env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
 if (uv tool list 2>$null | Select-String -Pattern '^leo-mcp ' -Quiet) {
     Write-Host "> leo-mcp is installed: updating..."
     leo-mcp update
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
     Write-Host "> installing leo-mcp..."
     uv tool install leo-mcp
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
 }
 

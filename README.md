@@ -52,12 +52,12 @@ No API key: leo-mcp never calls an LLM. It parses your repo locally.
 leo-mcp update
 ```
 
-One command, however leo-mcp was installed (uv tool, pipx, pip). It updates in place and works with sessions open. It prints exactly what to do when it can't, for example with an npx/uvx setup. Re-running the one-line installer does the same: it notices leo-mcp is there and calls `leo-mcp update`. (`uv tool install leo-mcp` on its own only says it's already installed.) So "update", "upgrade" or "reinstall" all end in the same place, whoever asks and however they ask. The MCP server tells your agent so.
+One command, however leo-mcp was installed (uv tool, pipx, pip, a venv without pip). It updates in place and works with sessions open. It prints exactly what to do when it can't, for example with an npx/uvx setup. Re-running the one-line installer does the same: it notices leo-mcp is there and calls `leo-mcp update`. (`uv tool install leo-mcp` on its own only says it's already installed.) So "update", "upgrade" or "reinstall" all end in the same place, whoever asks and however they ask. The MCP server tells your agent so.
 
 - **You don't need to watch for releases.** leo-mcp checks PyPI at most once a day, in the background. When there is a newer version, the first answer of each session ends with a line telling the agent to tell you, with the command to run. Only the package name is sent; `LEO_UPDATE_CHECK=0` turns the check off. `leo-mcp update --check` asks right away.
 - **Sessions already open keep the old version until you restart them.** A running process can't swap its own code. New sessions use the new version at once.
 - **Nothing else to do.** The client config and the hooks point to the same command and the same Python, so they keep working. Old indexes are cleaned up by themselves: other formats right away, unused ones after 60 days, those of folders that no longer exist on the next sweep.
-- **On Windows, don't use `uv tool install --force` or `uv tool upgrade` with sessions open.** They rebuild the whole environment while its `python.exe` is in use, fail halfway and leave leo-mcp broken until you reinstall. `leo-mcp update` avoids that. With a pip install, Windows can't replace a `leo-mcp.exe` that is running. `leo-mcp update` checks first and, if it's in use, changes nothing and tells you what to run.
+- **On Windows, don't use `uv tool install --force` or `uv tool upgrade` with sessions open.** They rebuild the whole environment while its `python.exe` is in use, fail halfway and leave leo-mcp broken until you reinstall. `leo-mcp update` avoids that. With pip or pipx, Windows can't replace a `leo-mcp.exe` that is running. `leo-mcp update` checks first and, if it's in use, changes nothing and tells you to close those sessions and run it again. With a pip install the command is `python -m leo_code.cli update`, using the Python leo-mcp is installed in; the agent gets the exact line.
 
 ## What your agent gets
 

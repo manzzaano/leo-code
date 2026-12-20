@@ -4,16 +4,16 @@ Quien usa leo-mcp lo pide de mil maneras ("actualiza", "reinstala", "sube de ver
 agente tiene que acertar sin conocer cómo se instaló. `leo-mcp update` lo averigua:
   uv tool → `uv pip install --upgrade-package leo-mcp` dentro del entorno de la tool
   pipx    → `pipx runpip leo-mcp install --upgrade leo-mcp`
-  pip     → `python -m pip install --upgrade leo-mcp`
+  pip     → `python -m pip install --upgrade leo-mcp` (`uv pip` si el venv no trae pip)
   npx/uvx → corren desde una caché con la versión fija: explica cómo pasar a una instalación
             que se actualiza
   editable (checkout de desarrollo) → git pull
 Siempre EN EL SITIO y solo leo-mcp (sus dependencias, si la nueva versión las pide): en
 Windows un ejecutable en marcha no se puede borrar, y `uv tool install leo-mcp@latest` o
 `pipx install --force` recrean el entorno entero, con su python.exe en uso por las sesiones
-abiertas: fallaban a medias y dejaban leo-mcp sin poder importarse (probado). Con pip, el
-lanzador leo-mcp.exe en uso tampoco se deja reemplazar: si lo está, no se toca nada y se
-explica qué hacer. La ruta del ejecutable y del intérprete no cambia, así que la config del
+abiertas: fallaban a medias y dejaban leo-mcp sin poder importarse (probado). Con pip y pipx,
+el leo-mcp.exe del entorno en uso tampoco se deja reemplazar: si lo está, no se toca nada y
+se explica qué hacer. La ruta del ejecutable y del intérprete no cambia, así que la config del
 cliente y los hooks siguen valiendo.
 
 El aviso: el servidor pregunta a PyPI en segundo plano como mucho una vez al día (solo el
@@ -95,6 +95,11 @@ def _fetch_latest(timeout: float = 3.0) -> str | None:
         return json.load(r)["info"]["version"]
 
 
+def check_failed() -> bool:
+    """La última consulta a PyPI falló (sin red, proxy...): no se sabe si hay versión nueva."""
+    return _read_state().get("ok") is False
+
+
 def refresh(force: bool = False) -> str | None:
     """Pregunta a PyPI si toca (o si force) y devuelve la versión nueva, si la hay."""
     if os.getenv("LEO_UPDATE_CHECK") == "0":
@@ -117,9 +122,9 @@ def refresh_bg() -> None:
 
 # ───────────────────────────── cómo se instaló ─────────────────────────────
 
-def _editable() -> str | None:
-    """Ruta del checkout si leo_code se importa desde fuera de site-packages (pip install -e,
-    PYTHONPATH): el metadato del paquete puede ser de otra instalación."""
+def _outside_site() -> str | None:
+    """Carpeta desde la que se importa leo_code si no es un site-packages (pip install -e,
+    PYTHONPATH, --target): el metadato del paquete puede ser de otra instalación."""
     import site
     import leo_code
     pkg = Path(leo_code.__file__).resolve().parent.parent
@@ -137,15 +142,10 @@ def _editable() -> str | None:
     return None
 
 
-def _uv_tool_dir() -> Path | None:
-    uv = shutil.which("uv")
-    if not uv:
-        return None
-    try:
-        out = subprocess.run([uv, "tool", "dir"], capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
+def _editable() -> str | None:
+    """El checkout de desarrollo (con .git) desde el que corre leo-mcp, si es el caso."""
+    src = _outside_site()
+    return src if src and src != "?" and (Path(src) / ".git").exists() else None
 
 
 def _same(a: Path, b: Path) -> bool:
@@ -156,14 +156,15 @@ def _same(a: Path, b: Path) -> bool:
 
 
 def install_method() -> str:
-    """'dev', 'uv', 'pipx', 'ephemeral' o 'pip'."""
-    if _editable():
-        return "dev"
+    """'dev', 'path', 'uv', 'pipx', 'ephemeral' o 'pip'. Sin subprocesos ni red: se llama
+    también desde el servidor y el hook de inicio."""
+    src = _outside_site()
+    if src:
+        return "dev" if _editable() else "path"
     prefix = Path(sys.prefix)
-    tools = _uv_tool_dir()
-    if tools and _same(prefix, tools / "leo-mcp"):
+    if (prefix / "uv-receipt.toml").exists():     # uv tool, esté o no uv en el PATH
         return "uv"
-    if prefix.parent.name == "venvs" and "pipx" in {p.name for p in prefix.parents}:
+    if (prefix / "pipx_metadata.json").exists():  # pipx, con su PIPX_HOME que sea
         return "pipx"
     from leo_code.cli import _ephemeral
     if _ephemeral(sys.executable):
@@ -176,6 +177,10 @@ def _extras() -> str:
     return "[semantic]" if importlib.util.find_spec("sentence_transformers") else ""
 
 
+def _python_cmd() -> str:
+    return f'"{sys.executable}" -m leo_code.cli update'
+
+
 def update_command(method: str | None = None) -> str:
     """Lo que hay que ejecutar para actualizar, en una línea (para el aviso al agente)."""
     method = method or install_method()
@@ -183,9 +188,10 @@ def update_command(method: str | None = None) -> str:
         return "uv tool install leo-mcp@latest` and then `leo-mcp init --user"
     if method == "dev":
         return "git pull"
-    if method == "pip" and os.name == "nt":
-        # pip no puede reemplazar el leo-mcp.exe con el que se lanza el propio update
-        return f'"{sys.executable}" -m leo_code.cli update'
+    if method in ("pip", "path"):
+        # el venv puede no estar activado, y en Windows pip no reemplaza el leo-mcp.exe
+        # desde el que se lanzaría el propio update
+        return _python_cmd()
     return "leo-mcp update"
 
 
@@ -204,23 +210,21 @@ def notice() -> str | None:
 # ───────────────────────────── leo-mcp update ─────────────────────────────
 
 def _busy_launchers() -> list[str]:
-    """En Windows, los lanzadores .exe de pip de este entorno que algún proceso tiene abiertos.
-    Se prueba renombrándolos y devolviéndolos: si no se dejan, pip tampoco podrá."""
+    """En Windows, los leo*.exe de este entorno que algún proceso está ejecutando: pip no puede
+    reemplazarlos y dejaría la instalación a medias. Se prueba abriéndolos para escribir (un
+    ejecutable en marcha no se deja), sin moverlos ni cambiarlos."""
     if os.name != "nt":
         return []
     import sysconfig
     busy = []
     for exe in Path(sysconfig.get_path("scripts")).glob("leo*.exe"):
-        probe = exe.with_name(exe.name + ".probe")
         try:
-            os.rename(exe, probe)
-        except OSError:
+            with open(exe, "r+b"):
+                pass
+        except PermissionError:
             busy.append(exe.name)
-            continue
-        try:
-            os.rename(probe, exe)
         except OSError:
-            busy.append(exe.name)   # no debería pasar; que se vea antes que perder el exe
+            pass
     return busy
 
 
@@ -236,18 +240,47 @@ def _installed_version() -> str | None:
         return None
 
 
+def _unpin_uv_receipt() -> None:
+    """`uv tool install leo-mcp==X` deja X en el recibo de la tool, y un `uv tool upgrade`
+    posterior volvería a X. Tras actualizar, se quita esa versión fija."""
+    import re
+    p = Path(sys.prefix) / "uv-receipt.toml"
+    try:
+        s = p.read_text(encoding="utf-8")
+    except OSError:
+        return
+    new = re.sub(r'(\{\s*name\s*=\s*"leo-mcp"[^}\n]*?),\s*specifier\s*=\s*"[^"]*"', r"\1", s)
+    if new != s:
+        try:
+            p.write_text(new, encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _has_pip() -> bool:
+    import importlib.util
+    return importlib.util.find_spec("pip") is not None
+
+
 def cmd_update(args) -> int:
     check_only = getattr(args, "check", False)
     latest = refresh(force=True)
+    failed = check_failed()
     if os.getenv("LEO_UPDATE_CHECK") == "0" and not latest:
         try:
             latest = _fetch_latest()   # pedido a mano: se pregunta aunque el aviso esté apagado
             latest = latest if _newer(latest) else None
+            failed = False
         except Exception:
-            pass
+            failed = True
     if check_only:
-        print(f"leo-mcp {latest} is available (installed: {__version__}). Update: `{update_command()}`"
-              if latest else f"leo-mcp {__version__} is the latest version.")
+        if latest:
+            print(f"leo-mcp {latest} is available (installed: {__version__}). Update: `{update_command()}`")
+        elif failed:
+            print(f"Could not reach PyPI (no network or a proxy); leo-mcp {__version__} is installed.")
+            return 1
+        else:
+            print(f"leo-mcp {__version__} is the latest version.")
         return 0
 
     method = install_method()
@@ -255,6 +288,11 @@ def cmd_update(args) -> int:
     if method == "dev":
         print(f"leo-mcp runs from a development checkout ({_editable()}): update it with `git pull`.")
         return 0
+    if method == "path":
+        print(f"leo-mcp is imported from {_outside_site()} (PYTHONPATH or pip --target), not from an"
+              " installed package: update that copy, or install it properly with"
+              " `uv tool install leo-mcp` and run `leo-mcp init` again.")
+        return 1
     if method == "ephemeral":
         print(f"This leo-mcp ({__version__}) runs from a temporary npx/uvx cache with a fixed version,"
               " so there is nothing to update in place. For an install that `leo-mcp update` keeps"
@@ -263,31 +301,31 @@ def cmd_update(args) -> int:
               "  leo-mcp init --user        # Claude Code; other clients: leo-mcp init --client <name>\n"
               "With npx, `npx -y leo-mcp@latest` in the client config always starts the latest version.")
         return 0
-    if method == "uv":
-        uv = shutil.which("uv")
-        if not uv:
-            print("leo-mcp is a uv tool but `uv` is not on PATH; run: uv tool install leo-mcp@latest",
-                  file=sys.stderr)
-            return 1
-        cmd = [uv, "pip", "install", "--python", sys.executable, "--upgrade-package", "leo-mcp", spec]
-    elif method == "pipx":
-        cmd = [shutil.which("pipx") or "pipx", "runpip", "leo-mcp", "install", "--upgrade",
-               "--upgrade-strategy", "only-if-needed", spec]
-    else:
-        if os.name == "nt" and Path(sys.argv[0]).suffix.lower() == ".exe" or (
-                os.name == "nt" and Path(sys.argv[0]).stem.lower() == "leo-mcp"):
+    if method in ("pip", "pipx") and os.name == "nt":
+        if Path(sys.argv[0]).stem.lower().startswith("leo"):
             print("On Windows pip cannot replace leo-mcp.exe while it runs, and this command is"
-                  f" running from it. Run instead:\n  {update_command('pip')}")
+                  f" running from it. Run instead:\n  {_python_cmd()}")
             return 1
         busy = _busy_launchers()
         if busy:
             print(f"Not updated: {', '.join(busy)} is in use by open sessions, and Windows does not let"
-                  " pip replace it (pip would leave leo-mcp half-installed). Nothing was changed.\n"
+                  " pip replace it (it would leave leo-mcp half-installed). Nothing was changed.\n"
                   "Close the sessions that use leo-mcp (Claude Code, Cursor...) and run again:\n"
-                  f"  {update_command('pip')}")
+                  f"  {_python_cmd()}")
             return 1
-        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--upgrade-strategy",
-               "only-if-needed", spec]
+    if method == "uv" or (method == "pip" and not _has_pip()):
+        uv = shutil.which("uv")
+        if not uv:
+            print("`uv` is not on PATH, and this environment needs it to update (it has no pip)."
+                  " Install uv (https://docs.astral.sh/uv/) and run this again.", file=sys.stderr)
+            return 1
+        cmd = [uv, "pip", "install", "--python", sys.executable, "--upgrade-package", "leo-mcp", spec]
+    elif method == "pipx":
+        # sin --upgrade-strategy: pipx puede usar uv por debajo, y uv no lo acepta
+        cmd = [shutil.which("pipx") or "pipx", "runpip", Path(sys.prefix).name, "install",
+               "--upgrade", spec]
+    else:
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", spec]
     print("running: " + " ".join(cmd), flush=True)
     try:
         code = subprocess.run(cmd).returncode
@@ -298,8 +336,15 @@ def cmd_update(args) -> int:
         print(f"the update failed (exit {code}); leo-mcp {__version__} is still installed.",
               file=sys.stderr)
         return code
+    if method == "uv":
+        _unpin_uv_receipt()
     now = _installed_version() or "?"
-    _write_state({"checked": time.time(), "latest": now if _ver(now) else latest, "ok": True})
+    if _ver(now):
+        _write_state({"checked": time.time(), "latest": max(now, latest or now, key=_ver), "ok": True})
+    if now == __version__ and latest and _newer(latest):
+        print(f"leo-mcp is still {now}: the installer found no newer version that fits this Python"
+              f" ({sys.version.split()[0]}), although PyPI has {latest}.")
+        return 1
     if now == __version__:
         print(f"leo-mcp {now} is already the latest version.")
     else:
