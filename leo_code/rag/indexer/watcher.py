@@ -10,6 +10,7 @@ Uso:
     indexer.watch("/path/to/repo")   # eventos de FS: evita re-walkear en cada sync
 """
 
+import gc
 import gzip
 import hashlib
 import json
@@ -294,6 +295,19 @@ class Indexer:
         if not merge:
             self._capsules = {}
         n = 0
+        # Sin recolector durante la carga: cada cápsula crea decenas de listas y dicts que
+        # disparaban pasadas del GC sobre todo lo ya cargado (django: ~1 s de 3)
+        gc_on = gc.isenabled()
+        gc.disable()
+        try:
+            n = self._load_lines(path)
+        finally:
+            if gc_on:
+                gc.enable()
+        print(f"[indexer] loaded: {path} ({n} symbols)")
+
+    def _load_lines(self, path: str) -> int:
+        n = 0
         with gzip.open(path, "rb") as f:
             first = f.readline()
             if first.strip() == b"{":
@@ -315,7 +329,7 @@ class Indexer:
                     properties=d.get("properties", {}),
                 )
                 n += 1
-        print(f"[indexer] loaded: {path} ({n} symbols)")
+        return n
 
     def sync(self, repo_path: str, since_mtime: float,
              languages: Optional[list[str]] = None, paths: set[str] | None = None) -> dict:

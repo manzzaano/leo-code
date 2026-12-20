@@ -6,6 +6,8 @@ BM25Okapi propio (misma fórmula que rank_bm25, sin numpy: eran 43 MB de instala
 
 import math
 import re
+import sys
+from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -53,41 +55,39 @@ class BM25Result:
 
 
 class BM25Index:
+    """Solo guarda lo que `search` usa: ids y el índice invertido. Guardar también los
+    tokens de cada documento y un dict por cápsula costaba ~60 MB en django."""
+
     def __init__(self):
         self._index = None
         self._ids: list[str] = []
-        self._meta: dict[str, dict] = {}
-        self._tokenized: list[list[str]] = []
+        self._caps: dict[str, Capsule] = {}
 
     def add(self, capsules: list[Capsule]):
-        docs = []
+        corpus = []
         for c in capsules:
             # Sin el cuerpo: medido en benchmark/nl_retrieval_bench.py, mete más ruido que señal.
             text = f"{c.name} {c.signature or ''} {c.docstring or ''} {Path(c.file_path or '').stem}"
-            tokens = code_tokens(text)
-            self._tokenized.append(tokens)
+            corpus.append(code_tokens(text))
             self._ids.append(c.id)
-            self._meta[c.id] = {"name": c.name, "file_path": c.file_path}
-            docs.append(" ".join(tokens))
-        self._index = _BM25Okapi(self._tokenized)
+            self._caps[c.id] = c
+        self._index = _BM25Okapi(corpus)
 
     def search(self, query: str, top_k: int = 20) -> list[BM25Result]:
-        if self._index is None or not self._tokenized:
+        if self._index is None or not self._ids:
             return []
         tokens = code_tokens(query)
         if not tokens:
             return []
         scores = self._index.get_scores(tokens)
         ranked = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
-        return [
-            BM25Result(
-                capsule_id=self._ids[i],
-                score=float(s),
-                name=self._meta.get(self._ids[i], {}).get("name", ""),
-                file_path=self._meta.get(self._ids[i], {}).get("file_path", ""),
-            )
-            for i, s in ranked[:top_k] if s > 0
-        ]
+        out = []
+        for i, s in ranked[:top_k]:
+            if s > 0:
+                c = self._caps[self._ids[i]]
+                out.append(BM25Result(capsule_id=c.id, score=float(s), name=c.name,
+                                      file_path=c.file_path))
+        return out
 
 
 class _BM25Okapi:
@@ -100,19 +100,25 @@ class _BM25Okapi:
                  epsilon: float = 0.25):
         self.k1, self.b = k1, b
         self.n = len(corpus)
-        self.doc_len = [len(d) for d in corpus]
+        self.doc_len = array("I", (len(d) for d in corpus))
         self.avgdl = sum(self.doc_len) / max(self.n, 1)
-        self.postings: dict[str, list[tuple[int, int]]] = {}
+        # término → array plano [doc, frecuencia, doc, frecuencia...]: una tupla por par
+        # eran ~56 bytes; aquí son 8
+        self.postings: dict[str, array] = {}
         for i, doc in enumerate(corpus):
             freqs: dict[str, int] = {}
             for w in doc:
                 freqs[w] = freqs.get(w, 0) + 1
             for w, f in freqs.items():
-                self.postings.setdefault(w, []).append((i, f))
+                p = self.postings.get(w)
+                if p is None:
+                    p = self.postings[sys.intern(w)] = array("I")
+                p.append(i)
+                p.append(f)
         self.idf: dict[str, float] = {}
         negative, idf_sum = [], 0.0
         for w, docs in self.postings.items():
-            df = len(docs)
+            df = len(docs) // 2
             self.idf[w] = idf = math.log(self.n - df + 0.5) - math.log(df + 0.5)
             idf_sum += idf  # a mano: sum() de 3.12 compensa y cambia el último bit
             if idf < 0:
@@ -126,6 +132,7 @@ class _BM25Okapi:
         scores = [0.0] * self.n
         for q in query_tokens:
             idf = self.idf.get(q) or 0
-            for i, f in self.postings.get(q, ()):
+            p = self.postings.get(q, ())
+            for i, f in zip(p[::2], p[1::2]):
                 scores[i] += idf * (f * (k1 + 1) / (f + k1 * (1 - b + b * self.doc_len[i] / avgdl)))
         return scores

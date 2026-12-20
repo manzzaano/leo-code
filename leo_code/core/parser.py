@@ -7,13 +7,27 @@ import ast
 import bisect
 import hashlib
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable
 from typing import Optional
 
 
-@dataclass
+def _interned(v):
+    """Misma cadena, un solo objeto: en django 72k cápsulas repetían 2,3k rutas y los mismos
+    nombres de llamada, módulo y clase (~40 MB de copias). Las largas (cuerpos) no se repiten."""
+    t = type(v)
+    if t is str:
+        return sys.intern(v) if len(v) <= 160 else v
+    if t is list:
+        return [_interned(x) for x in v]
+    if t is dict:
+        return {(sys.intern(k) if type(k) is str else k): _interned(x) for k, x in v.items()}
+    return v
+
+
+@dataclass(slots=True)
 class Capsule:
     id: str
     type: str  # function, class, module, variable, constant
@@ -33,6 +47,16 @@ class Capsule:
     # añadirlo después a 74k instancias rompía el reparto de claves de sus __dict__ y la
     # reconstrucción en frío subía 3 µs/símbolo (django).
     _http_scan: Optional[tuple] = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self):
+        for f in ("type", "name", "file_path", "language"):
+            v = getattr(self, f)
+            if type(v) is str:
+                setattr(self, f, sys.intern(v))
+        self.calls = _interned(self.calls)
+        self.called_by = _interned(self.called_by)
+        self.imports = _interned(self.imports)
+        self.properties = _interned(self.properties)
 
 
 def _make_id(file_path: str, start_line: int, signature: str) -> str:

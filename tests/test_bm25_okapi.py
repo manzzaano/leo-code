@@ -30,5 +30,6 @@ def test_puntuaciones_identicas_a_bm25okapi(query):
     idx = BM25Index()
     idx.add(_caps())
     ours = idx._index.get_scores(code_tokens(query))
-    ref = rank_bm25.BM25Okapi(idx._tokenized).get_scores(code_tokens(query))
+    corpus = [code_tokens(f"{c.name} {c.signature} {c.docstring} {c.name}") for c in _caps()]
+    ref = rank_bm25.BM25Okapi(corpus).get_scores(code_tokens(query))
     assert list(ours) == [float(x) for x in ref]

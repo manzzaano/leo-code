@@ -572,7 +572,10 @@ async def call_tool(_ctx, params: types.CallToolRequestParams) -> types.CallTool
         if handler is None:
             raise ValueError(f"Unknown tool: {params.name}")
         if _worker is not None:
-            ok, text = await asyncio.to_thread(_worker.call, params.name, params.arguments or {})
+            # el repo se resuelve aquí, con el cwd y LEO_REPO de esta sesión: el proceso que
+            # responde puede ser el compartido de ese repo, lanzado desde otra
+            args = {**(params.arguments or {}), "repo_path": _repo(params.arguments or {})}
+            ok, text = await asyncio.to_thread(_worker.call, params.name, args)
             if not ok:
                 raise ValueError(text)
         else:
@@ -719,9 +722,16 @@ async def main():
     if os.getenv("LEO_DEBUG_DUMP"):  # diagnóstico: volcar stacks periódicamente a stderr
         import faulthandler
         faulthandler.dump_traceback_later(60, repeat=True, file=sys.stderr)
-    if os.getenv("LEO_WORKER", "1") != "0":
-        _worker = _Worker(float(os.getenv("LEO_IDLE_EXIT_S", "600") or 0),
-                          float(os.getenv("LEO_CALL_TIMEOUT_S", "900") or 900))
+    mode = os.getenv("LEO_WORKER", "shared").strip().lower()
+    if mode != "0":
+        def private() -> _Worker:
+            return _Worker(float(os.getenv("LEO_IDLE_EXIT_S", "600") or 0),
+                           float(os.getenv("LEO_CALL_TIMEOUT_S", "900") or 900))
+        if mode == "session":
+            _worker = private()
+        else:   # por defecto: un proceso por repo para todas las sesiones (shared.py)
+            from leo_code.server.shared import SharedWorkers
+            _worker = SharedWorkers(float(os.getenv("LEO_CALL_TIMEOUT_S", "900") or 900), private)
     else:
         _preload_native(repo)
     # El canal MCP usa stdout y el indexer y otras libs hacen print() desde otros threads.
@@ -735,8 +745,8 @@ async def main():
             _warmup(repo)
         else:
             if repo is not None:   # precalentar como antes: el hijo indexa mientras llega la 1ª llamada
-                threading.Thread(target=_worker.call, args=("__warmup__", {}), daemon=True,
-                                 name="warmup").start()
+                threading.Thread(target=_worker.call, args=("__warmup__", {"repo_path": repo}),
+                                 daemon=True, name="warmup").start()
             else:
                 log.info("warmup: %s is not a project, nothing indexed", os.path.abspath("."))
             if _worker.idle_s > 0:
