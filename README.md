@@ -102,7 +102,12 @@ leo-mcp indexed C:\...\NEXUS  (build in 0.17s)
 | Env var | Default | Effect |
 |---|---|---|
 | `LEO_REPO` | client's working dir | repo to index when a tool call gives no `repo_path` |
-| `LEO_SEMANTIC` | off | semantic recall in `get_context`; needs the `semantic` extra (`uv tool install "leo-mcp[semantic]"`, sentence-transformers, ~2 GB with torch). `graph` doesn't need it |
+| `LEO_SEMANTIC` | off | `1` turns on semantic recall in `get_context`; needs the `semantic` extra (`uv tool install "leo-mcp[semantic]"`, sentence-transformers, ~2 GB with torch, ~400 MB more per session). Off even when the extra is installed. `graph` doesn't need it |
+| `LEO_IDLE_EXIT_S` | `600` | the index lives in a child process that exits after this many seconds without tool calls, so an idle session gives its memory back (~65 MB left); the next call restarts it from the on-disk index. `0` keeps it |
+| `LEO_WORKER` | `1` | `0` runs everything in the server process (no child, memory is kept until the session ends) |
+| `LEO_MAX_WALK_FILES` | `50000` | a folder that is not a git repo and has more files than this is not indexed (pass `repo_path` with the project inside it). Nested git repos are never walked into |
+| `LEO_SESSION_HINT` | `1` | the SessionStart hook tells the agent how to load and use leo-mcp in a git repo; `0` silences it |
+| `LEO_LOG_LEVEL` | `INFO` | the log in `<cache>/logs/leo-code.log`: start-up, indexing with memory, worker start/stop with memory freed, every guard-hook check |
 | `LEO_CACHE_DIR` | user cache | where indexes and logs go |
 | `LEO_MAX_FILE_KB` | `512` | skip source files larger than this |
 | `LEO_WATCH` | `1` | filesystem watcher; `0` falls back to re-scanning the tree (network mounts that drop events) |
