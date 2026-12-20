@@ -150,16 +150,17 @@ def _detached(caps: list) -> dict:
     return out
 
 
-def build_guard_map(caps: list, repo: str) -> dict:
+def build_guard_map(caps: list, repo: str, detach: bool = True) -> dict:
     """{"ruta/rel.py:Qual": [[qual, tipo, ruta, línea], ...]}: solo las definiciones con
-    algún llamador directo sin test, con la misma regla que el aviso en vivo."""
+    algún llamador directo sin test, con la misma regla que el aviso en vivo. detach=False
+    cuando las cápsulas son solo de quien llama (el proceso de --build-map): una copia menos."""
     from leo_code.core.boundary import link_http_edges
     from leo_code.core.graphquery import _qual
     from leo_code.core.guardian import Guardian
 
-    by_id = _detached(caps)
+    by_id = _detached(caps) if detach else {c.id: c for c in caps}
     link_http_edges(by_id)
-    guard = Guardian(by_id, repo)
+    guard = Guardian(by_id, repo, copy=detach)
     out: dict[str, list] = {}
     for cap in by_id.values():
         if not guard.gq._is_def(cap) or guard._is_test(cap, guard._root):
@@ -174,13 +175,14 @@ def build_guard_map(caps: list, repo: str) -> dict:
     return out
 
 
-def write_guard_map(repo: str, caps: list) -> Path | None:
+def write_guard_map(repo: str, caps: list, detach: bool = True) -> Path | None:
     """Calcula y escribe el mapa de forma atómica. None si no hay nada que escribir."""
     import gzip
     if not caps:
         return None
     from leo_code import engine
-    data = {"repo": repo, "index_format": engine._INDEX_FORMAT, "map": build_guard_map(caps, repo)}
+    data = {"repo": repo, "index_format": engine._INDEX_FORMAT,
+            "map": build_guard_map(caps, repo, detach)}
     path = guard_map_path(repo)
     path.parent.mkdir(parents=True, exist_ok=True)
     import threading
@@ -450,16 +452,51 @@ def build_map_main(repo: str) -> int:
     if not path.exists():
         print(f"no index for {repo}", file=sys.stderr)   # el servidor lo antepone con su prefijo
         return 1
-    real_stdout, sys.stdout = sys.stdout, sys.stderr   # el indexer imprime al cargar
+    # Varias sesiones en el mismo repo agendan cada una su mapa, y cada hijo carga el índice
+    # entero (~470 MB en django): uno a la vez por repo en todo el equipo, y ninguno si otro
+    # ya lo dejó al día.
+    lock = guard_map_path(repo).with_suffix(".building")
     try:
-        idx = Indexer(hygiene=True)
-        idx.load(str(path))
-        caps = engine._repo_caps(idx, repo)
-        write_guard_map(repo, caps)
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            stale = time.time() - lock.stat().st_mtime > _BUILD_LOCK_MAX_S
+        except OSError:
+            stale = True
+        if not stale:
+            _log("info", "guard map for %s: another process is building it", repo)
+            return 0
+        lock.unlink(missing_ok=True)   # de un proceso que murió a medias
+        return build_map_main(repo)
+    os.close(fd)
+    try:
+        if _map_fresh(repo, path):
+            _log("info", "guard map for %s: already up to date", repo)
+            return 0
+        real_stdout, sys.stdout = sys.stdout, sys.stderr   # el indexer imprime al cargar
+        try:
+            idx = Indexer(hygiene=True)
+            idx.load(str(path))
+            caps = engine._repo_caps(idx, repo)
+            del idx
+            write_guard_map(repo, caps, detach=False)
+        finally:
+            sys.stdout = real_stdout
     finally:
-        sys.stdout = real_stdout
+        lock.unlink(missing_ok=True)
     _log("info", "guard map for %s: %d symbols in %.1fs", repo, len(caps), time.monotonic() - t)
     return 0
+
+
+_BUILD_LOCK_MAX_S = 900   # el servidor da 900 s al hijo: un candado más viejo es de uno muerto
+
+
+def _map_fresh(repo: str, index_path: Path) -> bool:
+    try:
+        return guard_map_path(repo).stat().st_mtime >= index_path.stat().st_mtime
+    except OSError:
+        return False
 
 
 if __name__ == "__main__":

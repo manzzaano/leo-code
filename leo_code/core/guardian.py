@@ -103,14 +103,16 @@ def _key(c) -> tuple:
 
 
 class Guardian:
-    def __init__(self, capsules: dict, repo: str | None = None):
+    def __init__(self, capsules: dict, repo: str | None = None, copy: bool = True):
         # El guardián usa el grafo AUMENTADO con aristas de referencia/dispatch
         # (completitud: cambiar X que se invoca por dict debe marcar a quien lo despacha).
         # Sobre una COPIA de las listas `calls` para NO contaminar el grafo directo y
         # preciso que usan who_calls/trace/where (que se demuestra sound+complete vs ast).
         from leo_code.core.graphquery import _PyScope
         from leo_code.core.refgraph import RefIndex
-        aug = {k: _copy(c) for k, c in (capsules or {}).items()}
+        # copy=False: las cápsulas son solo del guardián (mapa del hook en su proceso): sin
+        # la copia, ~50 MB menos de pico en django
+        aug = {k: _copy(c) for k, c in (capsules or {}).items()} if copy else dict(capsules or {})
         scope = _PyScope(aug.values())     # no mira `calls`: vale antes y después de aumentar
         self._refs = ix = RefIndex(aug, scope)
         for c in aug.values():

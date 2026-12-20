@@ -109,8 +109,9 @@ _vs_lock = threading.Lock()
 
 # Recall semántico = extra opcional (`leo-mcp[semantic]`: sentence-transformers +
 # qdrant, ~2 GB con torch). Sin él el retrieval es exact + BM25 + scorer estructural
-# y `graph` no cambia. LEO_SEMANTIC=0 lo apaga aunque esté instalado.
-SEMANTIC = (os.getenv("LEO_SEMANTIC", "1") != "0"
+# y `graph` no cambia. Solo con LEO_SEMANTIC=1, aunque esté instalado: torch + MiniLM son
+# ~400 MB más por proceso (F1, informe de uso 09/12), y cada sesión de Claude lanza el suyo.
+SEMANTIC = (os.getenv("LEO_SEMANTIC", "0") == "1"
             and all(importlib.util.find_spec(m) for m in ("sentence_transformers", "qdrant_client")))
 
 

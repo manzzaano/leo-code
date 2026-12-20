@@ -14,11 +14,14 @@ Todo lo que ve el agente/usuario va en inglés (estándar del ecosistema MCP); e
 import asyncio
 import difflib
 import importlib
+import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import threading
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -128,6 +131,28 @@ def _repo(args: dict) -> str:
 
 def _fmt_langs(by_language: dict) -> str:
     return " · ".join(f"{lang} {n:,}" for lang, n in list(by_language.items())[:4])
+
+
+def _mem_mb() -> int | None:
+    """Memoria actual del proceso en MB (working set en Windows, RSS en Linux)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            import ctypes.wintypes as w
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [("cb", w.DWORD), ("faults", w.DWORD), ("peak", ctypes.c_size_t),
+                            ("ws", ctypes.c_size_t)] + [(f"f{i}", ctypes.c_size_t) for i in range(6)]
+            k = ctypes.WinDLL("kernel32")
+            k.GetCurrentProcess.restype = w.HANDLE
+            k.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.POINTER(_PMC), w.DWORD]
+            pmc = _PMC(cb=ctypes.sizeof(_PMC))
+            ok = k.K32GetProcessMemoryInfo(k.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb)
+            return round(pmc.ws / 2**20) if ok else None
+        with open("/proc/self/statm") as f:
+            return round(int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20)
+    except Exception:
+        return None
 
 
 def _peak_mb() -> int | None:
@@ -439,6 +464,71 @@ def _get_context(args: dict) -> str:
     return _relativize(header + ctx + sources + footer, repo)
 
 
+class _Worker:
+    """El proceso hijo (leo_code.server.worker) que hace el trabajo pesado: el servidor se
+    queda en ~65 MB y la memoria del índice vuelve al sistema cuando el hijo sale por
+    inactividad (F1). Una llamada a la vez; si el hijo muere, se relanza una vez."""
+
+    def __init__(self, idle_s: float):
+        self.idle_s = idle_s
+        self.proc: subprocess.Popen | None = None
+        self.lock = threading.Lock()
+        self.last = time.monotonic()
+        self.mem: int | None = None
+
+    def _send(self, tool: str, args: dict) -> dict | None:
+        if self.proc is None or self.proc.poll() is not None:
+            self.proc = subprocess.Popen([sys.executable, "-m", "leo_code.server.worker"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            log.info("worker started · pid %d", self.proc.pid)
+        try:
+            self.proc.stdin.write((json.dumps({"tool": tool, "args": args}) + "\n").encode())
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+        except OSError:
+            line = b""
+        if not line:
+            log.warning("worker pid %d exited (code %s)", self.proc.pid, self.proc.wait())
+            self.proc = None
+            return None
+        resp = json.loads(line)
+        self.mem = resp.get("mem")
+        return resp
+
+    def call(self, tool: str, args: dict) -> tuple[bool, str]:
+        with self.lock:
+            resp = self._send(tool, args) or self._send(tool, args)   # se relanza una vez
+            self.last = time.monotonic()
+        if resp is None:
+            return False, "leo-mcp: the worker process exited twice in a row; see the leo-mcp log."
+        return resp["ok"], resp["text"]
+
+    def stop(self, reason: str) -> None:
+        with self.lock:
+            p, self.proc = self.proc, None
+            if p is None or p.poll() is not None:
+                return
+            try:
+                p.stdin.write(b'{"tool": "__exit__"}\n')
+                p.stdin.close()
+                p.wait(timeout=30)   # escribe el índice pendiente: django ~2 s
+            except (OSError, subprocess.TimeoutExpired):
+                p.kill()
+            log.info("worker pid %d stopped (%s) · freed ~%s MB", p.pid, reason, self.mem)
+
+    def reap(self) -> None:
+        """Hilo: cierra el hijo tras idle_s sin llamadas."""
+        while True:
+            time.sleep(min(60.0, max(1.0, self.idle_s / 4)))
+            if self.proc is not None and time.monotonic() - self.last >= self.idle_s:
+                if self.lock.acquire(blocking=False):   # con una llamada en curso no está inactivo
+                    self.lock.release()
+                    self.stop(f"{self.idle_s:.0f} s idle")
+
+
+_worker: _Worker | None = None   # lo crea main(); sin él (tests, LEO_WORKER=0) todo va en proceso
+
+
 async def call_tool(_ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
     # El SDK v2 ya no convierte las excepciones en is_error: un error de uso (ValueError
     # legible) tiene que llegar al agente como resultado, no como error de protocolo.
@@ -446,7 +536,12 @@ async def call_tool(_ctx, params: types.CallToolRequestParams) -> types.CallTool
     try:
         if handler is None:
             raise ValueError(f"Unknown tool: {params.name}")
-        text = await asyncio.to_thread(handler, params.arguments or {})
+        if _worker is not None:
+            ok, text = await asyncio.to_thread(_worker.call, params.name, params.arguments or {})
+            if not ok:
+                raise ValueError(text)
+        else:
+            text = await asyncio.to_thread(handler, params.arguments or {})
     except Exception as e:
         return types.CallToolResult(content=[types.TextContent(type="text", text=str(e))], is_error=True)
     return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
@@ -532,7 +627,12 @@ def _default_repo() -> str | None:
 _PRELOAD = ("orjson", "tree_sitter", "tree_sitter_typescript", "tree_sitter_javascript")
 
 
-def _preload_native():
+def _preload_native(repo: str | None):
+    if engine.SEMANTIC and repo is None:
+        # Fuera de un proyecto, torch (~330 MB) se cargaba para nada (F1). Tampoco se puede
+        # importar luego en un worker (cuelgue de arriba): sin proyecto al arrancar, sin semántica.
+        engine.SEMANTIC = False
+        log.info("semantic off: the server did not start in a project")
     for name in _PRELOAD + (("torch", "sentence_transformers") if engine.SEMANTIC else ()):
         try:
             importlib.import_module(name)
@@ -577,12 +677,17 @@ def _prune_cache():
 
 async def main():
     setup_logging(log_dir=engine._CACHE_DIR / "logs")
+    global _worker
+    repo = _default_repo()
     log.info("start leo-mcp %s · pid %d · cwd %s · repo %s", __version__, os.getpid(),
-             os.path.abspath("."), _default_repo() or "none (not a project)")
+             os.path.abspath("."), repo or "none (not a project)")
     if os.getenv("LEO_DEBUG_DUMP"):  # diagnóstico: volcar stacks periódicamente a stderr
         import faulthandler
         faulthandler.dump_traceback_later(60, repeat=True, file=sys.stderr)
-    _preload_native()
+    if os.getenv("LEO_WORKER", "1") != "0":
+        _worker = _Worker(float(os.getenv("LEO_IDLE_EXIT_S", "600") or 0))
+    else:
+        _preload_native(repo)
     # El canal MCP usa stdout y el indexer y otras libs hacen print() desde otros threads.
     # stdio_server (SDK v2) sirve el protocolo por un descriptor privado y apunta el fd 1
     # a stderr mientras dura: el warmup arranca DENTRO, cuando sus print ya no llegan al canal.
@@ -590,9 +695,22 @@ async def main():
         # ...pero sys.stdout tiene su propio buffer: con un pipe, lo impreso esperaba en él y se
         # vaciaba al salir, con el fd 1 ya devuelto al canal. Tras el claim, print → stderr.
         sys.stdout = sys.stderr
-        _warmup(_default_repo())
+        if _worker is None:
+            _warmup(repo)
+        else:
+            if repo is not None:   # precalentar como antes: el hijo indexa mientras llega la 1ª llamada
+                threading.Thread(target=_worker.call, args=("__warmup__", {}), daemon=True,
+                                 name="warmup").start()
+            else:
+                log.info("warmup: %s is not a project, nothing indexed", os.path.abspath("."))
+            if _worker.idle_s > 0:
+                threading.Thread(target=_worker.reap, daemon=True, name="worker-reaper").start()
         threading.Thread(target=_prune_cache, daemon=True, name="prune-cache").start()
-        await server.run(read, write, server.create_initialization_options())
+        try:
+            await server.run(read, write, server.create_initialization_options())
+        finally:
+            if _worker is not None:
+                _worker.stop("server exit")
 
 
 def run_stdio():
