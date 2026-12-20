@@ -90,3 +90,11 @@ def test_no_indexa_el_home_aunque_sea_un_repo_git(tmp_path, monkeypatch):
     monkeypatch.setattr(index_hook.Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(index_hook, "_spawn", lambda cmd: pytest.fail("indexó el home"))
     assert index_hook.run({"cwd": str(tmp_path)}) is None
+
+
+def test_en_un_worktree_git_tambien_indexa(tmp_path, monkeypatch):
+    """En un `git worktree` (y en submódulos) `.git` es un FICHERO, no una carpeta."""
+    (tmp_path / ".git").write_text("gitdir: /otro/sitio/.git/worktrees/x\n", encoding="utf-8")
+    lanzados = []
+    monkeypatch.setattr(index_hook, "_spawn", lambda cmd: lanzados.append(cmd))
+    assert index_hook.run({"cwd": str(tmp_path)}) is not None and len(lanzados) == 1

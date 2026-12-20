@@ -136,6 +136,11 @@ def cmd_index(args) -> int:
             rel = os.path.relpath(c.file_path, repo).replace("\\", "/")
             print(f"    {c.name:<32} {n_callers(c):>3} callers  {rel}:{c.start_line}")
     print(f"  index cache: {engine.repo_index_path(repo)}")
+    from leo_code.guard_hook import write_guard_map
+    try:   # un proceso de un tiro: el mapa del aviso antes de editar, aquí y ya
+        write_guard_map(repo, caps)
+    except Exception as e:
+        print(f"  could not write the guard map: {e}", file=sys.stderr)
     return 0
 
 

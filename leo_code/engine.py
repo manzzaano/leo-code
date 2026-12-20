@@ -207,6 +207,13 @@ _structural_at: dict[str, float] = {}  # repo -> monotonic del último load/buil
 _generation: dict[str, int] = {}       # repo -> sube cuando cambian sus cápsulas (clave de caché)
 _SAVE_DEBOUNCE_S = 3.0  # espera tras el último cambio antes de escribir el índice a disco
 _save_timers: dict[str, tuple] = {}   # repo -> (Timer, ruta fijada al agendar)
+# Mapa del guard_hook (llamadores sin test por definición): ~9 s de CPU a 81k símbolos, así
+# que se rehace en un hilo y como mucho cada _GUARD_MAP_EVERY_S. Un mapa algo viejo solo
+# pierde llamadores añadidos en esos minutos; el archivo editado se parsea siempre al día.
+_GUARD_MAP_EVERY_S = float(os.getenv("LEO_GUARD_MAP_EVERY_S", "300"))
+_guard_maps: dict[str, tuple] = {}    # repo -> (monotonic del último mapa hecho, Timer pendiente | True en curso)
+_guard_map_again: set[str] = set()     # repos con un cambio llegado mientras su mapa se hacía
+_guard_map_lock = threading.Lock()
 _synced_at: dict[str, float] = {}   # repo -> reloj de pared del último sync (marca de `since_mtime`)
 
 _RESYNC_S = 5.0    # intervalo MÍNIMO entre re-walks del repo
@@ -236,7 +243,7 @@ def _warn_if_huge(repo: str, n: int) -> None:
 # Sube cuando cambia lo que el parser extrae (nuevas cápsulas, nuevas aristas): el índice
 # en disco se re-parsea solo por mtime, así que sin esto una caché vieja seguiría sirviendo
 # símbolos del parser anterior para siempre (p.ej. sin arrow functions ni atributos de clase).
-_INDEX_FORMAT = 16   # 16: métodos bajo `if TYPE_CHECKING` marcados (15: TS export decorado, ASI, ids)
+_INDEX_FORMAT = 17   # 17: `shadow` (variable local que tapa a una def del archivo); 16: métodos bajo `if TYPE_CHECKING` marcados (15: TS export decorado, ASI, ids)
 
 
 def repo_index_path(repo: str) -> Path:
@@ -244,6 +251,55 @@ def repo_index_path(repo: str) -> Path:
     a la vez no se pisan: cada server guarda solo su repo)."""
     h = hashlib.md5(repo.encode("utf-8")).hexdigest()[:8]
     return _CACHE_DIR / "repos" / f"{Path(repo).name}-{h}" / f"index-v{_INDEX_FORMAT}.json.gz"
+
+
+try:
+    _CACHE_MAX_AGE_DAYS = float(os.getenv("LEO_CACHE_MAX_AGE_DAYS", "60"))
+except ValueError:   # un valor roto no puede tumbar el import (ni el hook, que importa engine)
+    _CACHE_MAX_AGE_DAYS = 60.0
+_INDEX_FILE = re.compile(r"index(?:-v(\d+))?\.json\.gz$")
+_REPO_DIR = re.compile(r".+-[0-9a-f]{8}")   # nombre que da repo_index_path
+_LAST_USED = "last-used"   # se toca al CARGAR: el mtime del índice marca el sync y no se toca
+_TMP_MAX_AGE_S = 3600     # un .tmp más viejo no es de una escritura en curso (tardan segundos)
+
+
+def prune_cache(now: float | None = None) -> tuple[int, int]:
+    """Barre la caché de índices (informe de uso 2026-12-09, F5: nada se borraba nunca; en
+    un equipo de desarrollo, 170 de 182 MB eran formatos viejos). En cada carpeta de repo
+    borra los índices de formatos ANTERIORES al actual (uno posterior puede ser de otra
+    versión instalada a la vez) y, si nada en ella se tocó en _CACHE_MAX_AGE_DAYS, la carpeta
+    entera: copias, worktrees y temporales borrados no avisan. Es caché: se rehace sola.
+    Devuelve (archivos, carpetas) borrados."""
+    import shutil
+    root = _CACHE_DIR / "repos"
+    now = time.time() if now is None else now
+    files = dirs = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0, 0
+    for d in entries:
+        try:
+            if d.is_symlink() or not d.is_dir() or not _REPO_DIR.fullmatch(d.name):
+                continue
+            children = list(d.iterdir())
+            if not any(_INDEX_FILE.fullmatch(c.name) or c.name.startswith("guard-map")
+                       or c.name == _LAST_USED for c in children):
+                continue   # no es una carpeta de índice de leo-mcp: no se toca
+            newest = max((c.stat().st_mtime for c in children), default=d.stat().st_mtime)
+            if _CACHE_MAX_AGE_DAYS > 0 and now - newest > _CACHE_MAX_AGE_DAYS * 86400:
+                shutil.rmtree(d)
+                dirs += 1
+                continue
+            for c in children:
+                m = _INDEX_FILE.fullmatch(c.name)
+                if (m and int(m.group(1) or 0) < _INDEX_FORMAT) or (
+                        ".tmp" in c.name and now - c.stat().st_mtime > _TMP_MAX_AGE_S):
+                    c.unlink()   # .tmp: escritura cortada (cliente que mata el servidor a medias)
+                    files += 1
+        except OSError:
+            continue   # otro proceso escribiendo o borrando a la vez: ya se barrerá
+    return files, dirs
 
 
 def generation(repo: str) -> int:
@@ -279,6 +335,8 @@ def _write_index(repo: str, path: Path, timer: bool = False) -> None:
         if items:   # si no, nada de este repo que cachear (repo vacío, o ya purgado)
             path.parent.mkdir(parents=True, exist_ok=True)
             idx.save(str(path), items=items)
+            if timer:   # escritura diferida = servidor vivo: el mapa del hook, en su hilo
+                schedule_guard_map(repo)
     except Exception as e:   # el índice en disco es una CACHÉ: fallar al escribirla
         print(f"[leo-mcp] could not write the index cache: {e}", file=sys.stderr)
     finally:
@@ -307,6 +365,68 @@ def _schedule_save(repo: str) -> None:
     t.name = f"leo-save:{Path(repo).name}"
     _save_timers[repo] = (t, path)
     t.start()
+
+
+def schedule_guard_map(repo: str) -> None:
+    """Agenda rehacer el mapa del guard_hook: ya si nunca se hizo en este proceso, si no al
+    cumplirse _GUARD_MAP_EVERY_S del anterior. Uno pendiente por repo; nunca dos a la vez."""
+    with _guard_map_lock:
+        last, pending = _guard_maps.get(repo, (None, None))
+        if pending is True:     # construyéndose: otro al acabar, que este no ve el cambio
+            _guard_map_again.add(repo)
+            return
+        if pending is not None:
+            return
+        wait = 0.0 if last is None else max(0.0, last + _GUARD_MAP_EVERY_S - time.monotonic())
+        t = threading.Timer(wait, _build_guard_map, args=(repo,))
+        t.daemon = True
+        t.name = f"leo-guard-map:{Path(repo).name}"
+        _guard_maps[repo] = (last, t)
+        t.start()
+
+
+def ensure_guard_map(repo: str) -> None:
+    """Servidor recién arrancado con índice de disco y sin ediciones: sin esto el mapa no se
+    haría nunca. Lo agenda si falta o es más viejo que el índice."""
+    from leo_code.guard_hook import guard_map_path
+    idx_path, map_path = repo_index_path(repo), guard_map_path(repo)
+    try:   # sin índice en disco aún (build en frío, escritura diferida): esa escritura lo agenda
+        idx_mtime = idx_path.stat().st_mtime
+        stale = not map_path.exists() or map_path.stat().st_mtime < idx_mtime
+    except OSError:
+        return
+    if stale:
+        schedule_guard_map(repo)
+
+
+def _build_guard_map(repo: str) -> None:
+    """En un proceso HIJO que lee el índice ya escrito en disco: dentro del servidor, copias
+    de las cápsulas + Guardian subían el pico de django de 476 a 619 MB (gate (f) de la
+    auditoría, ≤500 MB) y los ~9 s de CPU competían por el GIL con las tools."""
+    import logging
+    import subprocess
+    log = logging.getLogger("leo.engine")
+    with _guard_map_lock:   # en curso: schedule_guard_map no agenda otro hasta que acabe
+        _guard_maps[repo] = (_guard_maps.get(repo, (None, None))[0], True)
+    kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE, "text": True, "timeout": 900,
+                "env": {**os.environ, "LEO_CACHE_DIR": str(_CACHE_DIR)}}
+    if os.name == "nt":
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        out = subprocess.run([sys.executable, "-m", "leo_code.guard_hook", "--build-map", repo], **kw)
+        if out.returncode:
+            raise RuntimeError((out.stderr or "").strip()[-300:] or f"exit {out.returncode}")
+    except Exception as e:   # caché: un fallo deja el hook en su camino sin mapa
+        print(f"[leo-mcp] could not write the guard map: {e}", file=sys.stderr)
+        log.warning("guard map for %s failed: %s", repo, e)
+    finally:   # el intervalo cuenta desde que ACABA: un mapa lento no se solapa con el siguiente
+        with _guard_map_lock:
+            _guard_maps[repo] = (time.monotonic(), None)
+            again = repo in _guard_map_again
+            _guard_map_again.discard(repo)
+        if again:
+            schedule_guard_map(repo)
 
 
 def flush_index(repo: str | None = None) -> None:
@@ -360,6 +480,10 @@ def ensure_structural(repo: str) -> dict | None:
             try:
                 idx.load(str(path), merge=True)
                 action = "load"
+                try:   # uso sin cambios: que el barrido de la caché no la dé por abandonada
+                    (path.parent / _LAST_USED).touch()
+                except OSError:
+                    pass
             except Exception:
                 path.unlink(missing_ok=True)  # caché corrupta → rebuild
         # Marca de "desde cuándo mirar": la del sync anterior de ESTA sesión, y si no
@@ -552,6 +676,77 @@ def _get_bm25(repo: str, caps: dict) -> object:
     return _bm25_stores[repo][1]
 
 
+def _query_terms(query: str, caps: dict) -> tuple[set[str], set[str], set[str]]:
+    """(palabras ≥4, partes de código, siglas discriminantes) de la pregunta."""
+    from leo_code.rag.bm25 import _STOP, code_tokens
+    # Sin palabras de pregunta: "where" casaba con GraphQuery.where y "does"/"what" con todo.
+    query_words = set(re.findall(r"\w{4,}", query.lower())) - _STOP
+    query_parts = set(code_tokens(query))
+    # Siglas y palabras cortas ("CV", "db", "ws"): el corte en 4 las tiraba y "How does CV
+    # tailoring work?" no casaba con cv_morpher.py (medido en NEXUS: el contexto lo lideraba
+    # pdf_factory, código muerto). Solo cuentan como PARTE completa de un nombre/stem, nunca
+    # como subcadena, para no reintroducir ruido.
+    # Palabra ENTERA de 2-3 letras (o parte entera de un identificador: «cv_tools» → «cv»):
+    # sin los bordes, «settings» daba «set», «where» «re» y «model» «mod» (medido en django:
+    # traían set_option.py, contains_re_named_group.py y test_mod.py con prioridad máxima).
+    short_words = {w for w in re.findall(r"(?<![a-z0-9])[a-z0-9]{2,3}(?![a-z0-9])", query.lower())
+                   if w not in _SHORT_STOP}
+    # ...y solo si DISCRIMINAN: "cv" señala un archivo (cv_morpher.py), pero "run" o "tab"
+    # aparecen en medio repo y, con la prioridad máxima de specific_match, arrastraban
+    # archivos irrelevantes (medido en NEXUS: la pregunta del Mentor abría con alembic/env.py).
+    short_words = discriminant_short_words(short_words, caps)
+    # Expandir: "retrieve_subgraph" → {"retrieve_subgraph", "retrieve", "subgraph"}
+    query_words = query_words | {
+        part for w in query_words for part in w.split("_") if len(part) >= 4
+    }
+    return query_words, query_parts, short_words
+
+
+# El lookbehind hace que solo se empiece al principio de la palabra: sin él era cuadrático
+# (una palabra de 100k caracteres pegada en la pregunta tardaba 158 s).
+_PATH_TOKEN = re.compile(r"(?<![\w.\-:~])(?:[\w.\-:~]*(?:[/\\][\w.\-]+)+[/\\]?|[\w.\-]+[/\\])")
+
+
+def written_paths(query: str, files: set[str], repo: str = "") -> tuple[set[str], set[str], str]:
+    """Rutas escritas en la pregunta resueltas contra `files` (rutas relativas, minúsculas, «/»).
+
+    Devuelve (archivos, directorios, pregunta sin las rutas resueltas). Una ruta casa entera o
+    como sufijo por componentes («migrations/base.py» → tests/migrations/base.py), con o sin
+    extensión, con «\\» o absoluta bajo `repo`; si alguna casa entera, solo esa. Lo que no
+    resuelve («and/or», un archivo que no existe) se queda en la pregunta, como antes.
+    """
+    root = os.path.abspath(repo).lower().replace("\\", "/").rstrip("/") + "/" if repo else None
+    found: set[str] = set()
+    dirs: set[str] = set()
+    all_dirs: set[str] | None = None
+    rest = query
+    for m in _PATH_TOKEN.finditer(query):
+        tok = m.group(0)
+        t = tok.replace("\\", "/").lower().rstrip(".:")
+        if root and t.startswith(root):
+            t = t[len(root):]
+        while t.startswith("./"):
+            t = t[2:]
+        t = t.strip("/")
+        if not t:
+            continue
+        hit = {f for f in files if t in (f, f.rsplit(".", 1)[0])}
+        hit = hit or {f for f in files
+                      if f.endswith("/" + t) or f.rsplit(".", 1)[0].endswith("/" + t)}
+        if hit:
+            found |= hit
+        else:
+            if all_dirs is None:
+                all_dirs = {"/".join(f.split("/")[:i]) for f in files
+                            for i in range(1, f.count("/") + 1)}
+            dhit = {t} & all_dirs or {d for d in all_dirs if d.endswith("/" + t)}
+            if not dhit:
+                continue
+            dirs |= dhit
+        rest = rest.replace(tok, " ")
+    return found, dirs, rest
+
+
 def compute_context(repo: str, query: str, task_type_in: str = "auto",
                     budget_tokens_in: int = 0, self_sufficient: bool = False) -> dict:
     """Retrieval híbrido (exact + Qdrant + BM25 + scorer → RRF) + compress.
@@ -608,38 +803,23 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
         return {"context": context, "tokens": len(context) // 2, "task_type": task_type, "capsules_total": len(caps)}
 
     # Hybrid: exact match (one rep per file for path, name match) + semantic
-    from leo_code.rag.bm25 import _STOP, code_tokens
-    # Sin palabras de pregunta: "where" casaba con GraphQuery.where y "does"/"what" con todo.
-    query_words = set(re.findall(r"\w{4,}", query.lower())) - _STOP
-    query_parts = set(code_tokens(query))
-    # Siglas y palabras cortas ("CV", "db", "ws"): el corte en 4 las tiraba y "How does CV
-    # tailoring work?" no casaba con cv_morpher.py (medido en NEXUS: el contexto lo lideraba
-    # pdf_factory, código muerto). Solo cuentan como PARTE completa de un nombre/stem, nunca
-    # como subcadena, para no reintroducir ruido.
-    # Palabra ENTERA de 2-3 letras (o parte entera de un identificador: «cv_tools» → «cv»):
-    # sin los bordes, «settings» daba «set», «where» «re» y «model» «mod» (medido en django:
-    # traían set_option.py, contains_re_named_group.py y test_mod.py con prioridad máxima).
-    short_words = {w for w in re.findall(r"(?<![a-z0-9])[a-z0-9]{2,3}(?![a-z0-9])", query.lower())
-                   if w not in _SHORT_STOP}
-    # ...y solo si DISCRIMINAN: "cv" señala un archivo (cv_morpher.py), pero "run" o "tab"
-    # aparecen en medio repo y, con la prioridad máxima de specific_match, arrastraban
-    # archivos irrelevantes (medido en NEXUS: la pregunta del Mentor abría con alembic/env.py).
-    short_words = discriminant_short_words(short_words, caps)
-    # Expandir: "retrieve_subgraph" → {"retrieve_subgraph", "retrieve", "subgraph"}
-    query_words = query_words | {
-        part for w in query_words for part in w.split("_") if len(part) >= 4
-    }
+    from leo_code.rag.bm25 import code_tokens
+    # Rutas escritas («tests/migrations/base.py», «leo_code\rag\», absolutas): se resuelven
+    # contra el repo y sus palabras dejan de casar stems sueltos. Sin esto, en django «tests»
+    # traía cientos de tests.py y la ruta pedida lideraba en 13 de 30 consultas (dir: 0 de 20).
+    path_files, path_dirs, query_rest = written_paths(query, set(rel.values()), repo)
+    query_words, query_parts, short_words = _query_terms(query, caps)
+    rest_words, _, rest_short = (_query_terms(query_rest, caps) if query_rest != query
+                                 else (query_words, query_parts, short_words))
 
-    # Detectar prefijos de directorio en la query: "query/", "src/", etc.
-    dir_prefixes: set[str] = set()
-    for match in re.findall(r"\b([\w_-]+)/", query):
-        dir_prefixes.add(match.lower())
+    # Directorios nombrados: ruta relativa al repo (con la absoluta, «users/» casaba con todo)
+    dir_prefixes = path_dirs
+
+    def _in_dir(k) -> bool:
+        return any(rel[k].startswith(d + "/") for d in path_dirs)
 
     def _dir_priority(c):
-        if not dir_prefixes:
-            return 0
-        fp = (c.file_path or "").lower().replace("\\", "/")
-        return 1 if any(f"/{d}/" in fp for d in dir_prefixes) else 0
+        return 1 if path_dirs and _in_dir(c.id) else 0
 
     # Detect files named explicitly in query (e.g. "pipeline.py" → all capsules from that file)
     specific_file_paths: set[str] = set()
@@ -648,8 +828,9 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
         if stem.startswith("__"):
             continue  # "init" no nombra los __init__.py (sin esto, la query de `leo-mcp init` traía 5)
         parts = set(re.split(r"[_\-.]", stem))
-        if any(w == stem or w == stem.replace("_", "") for w in query_words) or (short_words & parts):
+        if any(w == stem or w == stem.replace("_", "") for w in rest_words) or (rest_short & parts):
             specific_file_paths.add(c.file_path)
+    specific_file_paths |= {c.file_path for k, c in caps.items() if rel[k] in path_files}
 
     specific_match: list = []  # ALL capsules from explicitly-named files (highest priority)
     loose_match: list = []     # ruta o nombre que casa con alguna palabra: candidatos, no líderes
@@ -664,8 +845,10 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     # ruta (en guard_hook.py, el `from __future__ import annotations`) y cualquier nombre
     # con la palabra dentro ("calls" → include_calls). Ahora solo lidera el símbolo nombrado
     # tal cual; el resto entra en la fusión ordenado por palabras compartidas con la query.
+    # Las palabras de una ruta resuelta no nombran símbolos («tests/defer_regress/» abría
+    # con QuerySet.defer en django).
     named = [c for c in loose_match
-             if c.name.split(".")[-1].lower() in query_words and not _demoted(c, query_parts)]
+             if c.name.split(".")[-1].lower() in rest_words and not _demoted(c, query_parts)]
     # el corte a 5 de abajo: `CanActivate` (interface) no debe perder frente a N `canActivate`
     # y el identificador escrito tal cual va antes de sus partes: «delete_file» se expande a
     # «delete», y los N `delete` de django lo echaban del corte (medido: 19/40 → 40/40)
@@ -700,6 +883,14 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     exact = written + specific_match[:20] + [c for c in named if c not in written]
     exact_ids = {c.id for c in exact}
     loose_match = [c for c in loose_match if c.id not in exact_ids][:15]
+    # Directorio nombrado: sus símbolos entran como canal propio (los que comparten palabras con
+    # la pregunta primero; sin cuerpo al final) y abren el resto del contexto, tras lo exacto.
+    dir_match: list = []
+    if path_dirs:
+        dir_match = [c for k, c in caps.items() if _in_dir(k) and c.id not in exact_ids]
+        dir_match.sort(key=lambda c: (c.type in _NO_BODY, -len(query_parts & set(
+            code_tokens(f"{c.name} {Path(c.file_path).stem}")))))
+        dir_match = dir_match[:30]
 
     # Fast start: cargar el encoder cuesta ~9s por proceso. Con el encoder frío,
     # esta query sirve solo con las patas estructurales (exact + BM25 + scorer,
@@ -730,6 +921,7 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
         pool_ids = list(dict.fromkeys(
             [c.id for c in exact]
             + [c.id for c in loose_match]
+            + [c.id for c in dir_match]
             + [c.id for c in semantic]
             + [bm.capsule_id for bm in bm25_results if bm.capsule_id in caps]
         ))
@@ -746,6 +938,8 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
         fused_scores[c.id] = fused_scores.get(c.id, 0) + 1 / (60 + rank + 1)
     for rank, c in enumerate(loose_match):
         fused_scores[c.id] = fused_scores.get(c.id, 0) + 1 / (60 + rank + 1)
+    for rank, c in enumerate(dir_match):
+        fused_scores[c.id] = fused_scores.get(c.id, 0) + 1 / (60 + rank + 1)
     for rank, c in enumerate(semantic):
         fused_scores[c.id] = fused_scores.get(c.id, 0) + 1 / (60 + rank + 1)
     for rank, bm in enumerate(bm25_results):
@@ -758,6 +952,9 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     fused_ids = sorted(fused_scores, key=fused_scores.get, reverse=True)
     top_caps = [caps[rid] for rid in fused_ids if rid in caps and rid not in exact_ids]
     top_caps.sort(key=lambda c: _demoted(c, query_parts))  # estable: conserva el orden RRF
+    if path_dirs:
+        dir_ids = {c.id for c in dir_match}
+        top_caps.sort(key=lambda c: c.id not in dir_ids)
     top_caps = exact + top_caps
     top_caps = top_caps[:cap]
 

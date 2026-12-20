@@ -583,6 +583,7 @@ class _PyScope:
         pt = props.get("param_types") or _NONE
         top = self.top.get(here, _NONE)
         binds = self.binds.get(here, _NONE)
+        sh = props.get("shadow") or _NONE     # variables locales que tapan a la def/import del archivo
         memo = self._memo.get(here)
         if memo is None:
             memo = self._memo[here] = {}
@@ -601,7 +602,7 @@ class _PyScope:
                 else:
                     resolved[t.id] = t
                 continue
-            if recv == "" and name not in local and name not in top and name not in binds:
+            if recv == "" and name not in local and (name in sh or name not in top and name not in binds):
                 if name not in _BUILTINS:
                     by_name.append(name)
                 continue
@@ -609,6 +610,9 @@ class _PyScope:
                 param = recv in pt
                 typed = self._param_typed if param else self._typed
                 forms = pt[recv] if param else lt[recv]
+                if sh and not param and any((m or c) in sh for c, m in forms if m != "{}"):
+                    by_name.append(name)      # `x = C()` con `C` variable local: no es la clase del archivo
+                    continue
                 if local:                     # import dentro de la función: C depende de ella
                     t = typed(forms, name, local, top, binds, here)
                 else:
@@ -622,7 +626,7 @@ class _PyScope:
                     for d in t:
                         resolved[d.id] = d
                 continue
-            if recv and recv not in local and recv not in binds and recv not in top:
+            if recv and recv not in local and (recv in sh or recv not in binds and recv not in top):
                 (by_name if loose is None else loose).append(name)   # obj.foo(), a.b.foo(): por nombre
                 continue
             if (recv or name) in local:       # import dentro de la función: tapa al del archivo
@@ -634,6 +638,8 @@ class _PyScope:
                     else:
                         for d in t:
                             resolved[d.id] = d
+                if (recv or name) in sh:      # además ligado como variable: puede ser otra cosa
+                    by_name.append(name)
                 continue
             else:
                 # mismo archivo + receptor + nombre → mismo destino. Clave str: el GC no la rastrea

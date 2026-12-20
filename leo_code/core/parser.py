@@ -149,7 +149,37 @@ def _resolution_props(node) -> dict:
         types = _param_types(node)
         if types:
             props["param_types"] = types
+        shadow = _shadowed(node, forms)
+        if shadow:
+            props["shadow"] = shadow
     return props
+
+
+def _shadowed(fn, forms) -> list[str]:
+    """Nombres de llamada (`x()`) o receptores (`x.foo()`) de `fn` que `fn` liga como
+    variable local: parámetro, asignación, bucle, `with`, `except`, def anidada…
+    Tapan a la def o al import del archivo con ese nombre (`def eval(cls, arg)` con
+    `class arg` en el módulo): GraphQuery no los resuelve por el archivo. Los imports
+    locales no cuentan: van en `local_binds`. Sin flujo, también en anidadas: la unión
+    puede salir mayor, nunca menor."""
+    used = {r or n for n, r in forms if r not in (".", "super()")}
+    out = set()
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            x = n.id
+        elif isinstance(n, ast.arg):
+            x = n.arg
+        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
+            x = n.name
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            x = n.rest
+        elif isinstance(n, _DEFS) and n is not fn:
+            x = n.name
+        else:
+            continue
+        if x in used:
+            out.add(x)
+    return sorted(out)
 
 
 def _ann_form(a) -> tuple[str, str] | None:
