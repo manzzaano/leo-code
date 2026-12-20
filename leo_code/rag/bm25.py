@@ -61,7 +61,7 @@ class BM25Index:
     def __init__(self):
         self._index = None
         self._ids: list[str] = []
-        self._caps: dict[str, Capsule] = {}
+        self._where: list[tuple[str, str]] = []   # (nombre, ruta) por documento: no retiene cápsulas viejas
 
     def add(self, capsules: list[Capsule]):
         corpus = []
@@ -70,7 +70,7 @@ class BM25Index:
             text = f"{c.name} {c.signature or ''} {c.docstring or ''} {Path(c.file_path or '').stem}"
             corpus.append(code_tokens(text))
             self._ids.append(c.id)
-            self._caps[c.id] = c
+            self._where.append((c.name, c.file_path))
         self._index = _BM25Okapi(corpus)
 
     def search(self, query: str, top_k: int = 20) -> list[BM25Result]:
@@ -84,9 +84,9 @@ class BM25Index:
         out = []
         for i, s in ranked[:top_k]:
             if s > 0:
-                c = self._caps[self._ids[i]]
-                out.append(BM25Result(capsule_id=c.id, score=float(s), name=c.name,
-                                      file_path=c.file_path))
+                name, path = self._where[i]
+                out.append(BM25Result(capsule_id=self._ids[i], score=float(s), name=name,
+                                      file_path=path))
         return out
 
 

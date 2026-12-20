@@ -26,7 +26,8 @@ log = logging.getLogger("leo.mcp")
 
 _IS_WIN = sys.platform == "win32"
 _CONNECT_S = 30.0       # lo que puede tardar en aceptar un proceso recién lanzado
-_FIRST_CLIENT_S = 30.0  # un proceso sin ninguna sesión conectada en este tiempo se va
+_FIRST_CLIENT_S = 30.0
+_RETRY_S = 300.0        # tras no poder conectar, lo que se tarda en volver a lanzar uno  # un proceso sin ninguna sesión conectada en este tiempo se va
 
 
 def _run_dir() -> Path:
@@ -39,32 +40,30 @@ def _run_dir() -> Path:
 
 
 def _authkey() -> bytes:
-    """Clave del usuario: solo quien puede leer su caché habla con sus procesos."""
+    """Clave del usuario: solo quien puede leer su caché habla con sus procesos. Se escribe
+    en un temporal y se enlaza: quien la lee la ve entera o no la ve."""
     path = _run_dir() / "key"
-    # O_BINARY: en Windows, sin él, cada \n de la clave se escribía como \r\n
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(path, flags, 0o600)
-    except FileExistsError:
-        for _ in range(50):   # otro proceso la está escribiendo ahora mismo
+    for _ in range(3):
+        try:
             key = path.read_bytes()
             if len(key) == 32:
                 return key
-            time.sleep(0.02)
-        # corrupta: se sustituye entera (un proceso con la vieja deja de aceptar: se relanza)
+            path.unlink()   # corrupta (o de antes del enlace atómico): fuera, y se crea otra
+        except FileNotFoundError:
+            pass
         key = os.urandom(32)
-        tmp = path.with_name(f"key.{os.getpid()}")
-        tmp.write_bytes(key)
+        tmp = path.with_name(f"key.{os.getpid()}.{threading.get_ident()}")
+        tmp.write_bytes(key)   # binario: en Windows un \n no se vuelve \r\n
         if not _IS_WIN:
             os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-        return key
-    key = os.urandom(32)
-    try:
-        os.write(fd, key)
-    finally:
-        os.close(fd)
-    return key
+        try:
+            os.link(tmp, path)   # falla si otro la creó antes: entonces vale la suya
+            return key
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+    raise RuntimeError(f"leo-mcp: could not create the key file {path}")
 
 
 def _norm(repo: str) -> str:
@@ -72,8 +71,9 @@ def _norm(repo: str) -> str:
 
 
 def _tag(repo: str) -> str:
-    from leo_code import engine
-    raw = f"{os.path.normcase(str(engine._CACHE_DIR))}\0{_norm(repo)}"
+    from leo_code import __version__, engine
+    # con la versión: tras actualizar, un proceso viejo vivo no atiende a las sesiones nuevas
+    raw = f"{__version__}\0{os.path.normcase(str(engine._CACHE_DIR))}\0{_norm(repo)}"
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:24]
 
 
@@ -88,7 +88,8 @@ def address(repo: str) -> tuple[str, str]:
         d = Path(tempfile.gettempdir()) / f"leo-mcp-{os.getuid()}"
         d.mkdir(mode=0o700, exist_ok=True)
         st = os.lstat(d)
-        if st.st_uid != os.getuid() or (st.st_mode & 0o077):
+        import stat
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077):
             raise RuntimeError(f"leo-mcp: {d} is not private to this user")
         path = str(d / f"{tag}.sock")
     return path, "AF_UNIX"
@@ -107,6 +108,7 @@ class SharedWorkers:
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
         self._spawned: list[subprocess.Popen] = []
+        self._failed: dict[str, float] = {}   # repo → cuándo no se pudo: no esperar 30 s en cada llamada
         self.idle_s = 0.0                  # el proceso compartido se cierra solo: sin reaper aquí
 
     def _lock(self, key: str) -> threading.Lock:
@@ -182,20 +184,36 @@ class SharedWorkers:
         with self._lock(key):
             for attempt in (0, 1):   # una conexión rota (proceso que salió) se relanza una vez
                 if key not in self._conns:
-                    hit = self._connect(repo, spawn=True)
+                    # tras un fallo, 5 min sin lanzar otro: solo se mira si ya hay uno
+                    spawn = time.monotonic() - self._failed.get(key, -1e9) > _RETRY_S
+                    try:
+                        hit = self._connect(repo, spawn=spawn)
+                    except Exception:   # sin clave, sin carpeta, Popen que falla: hijo propio
+                        log.exception("shared worker for %s", repo)
+                        hit = None
                     if hit is None:
+                        self._failed[key] = time.monotonic()
                         break
+                    self._failed.pop(key, None)
                     self._conns[key] = hit
                 conn, pid = self._conns[key]
                 try:
                     conn.send_bytes(json.dumps({"tool": tool, "args": args}).encode())
+                    # 1º "started" cuando le toca (puede esperar a la de otra sesión: esa espera
+                    # no mata nada); desde ahí corre el plazo de ESTA llamada
                     if not conn.poll(self.timeout_s):
                         self._drop(key)
-                        _kill(pid)
-                        log.warning("shared worker pid %d: call over %.0f s, stopped", pid, self.timeout_s)
-                        return False, (f"leo-mcp: the call took more than {self.timeout_s:.0f} s and "
-                                       "was stopped; the next call starts a fresh worker.")
+                        return False, (f"leo-mcp: the shared worker was busy for more than "
+                                       f"{self.timeout_s:.0f} s with another session's call; try again.")
                     resp = json.loads(conn.recv_bytes())
+                    if resp.get("started"):
+                        if not conn.poll(self.timeout_s):
+                            self._drop(key)
+                            _kill(pid)
+                            log.warning("shared worker pid %d: call over %.0f s, stopped", pid, self.timeout_s)
+                            return False, (f"leo-mcp: the call took more than {self.timeout_s:.0f} s and "
+                                           "was stopped; the next call starts a fresh worker.")
+                        resp = json.loads(conn.recv_bytes())
                     return resp["ok"], resp["text"]
                 except (OSError, EOFError, ValueError, KeyError):
                     log.info("shared worker pid %d: connection lost (attempt %d)", pid, attempt + 1)
@@ -211,6 +229,7 @@ class SharedWorkers:
         """Cierra las conexiones de la sesión: el proceso de un repo sin sesiones se va solo."""
         for key in list(self._conns):
             self._drop(key)
+        self._spawned = [p for p in self._spawned if p.poll() is None]
         if self._private is not None:
             self._private.stop(reason)
 
@@ -261,8 +280,17 @@ def serve(repo: str) -> None:
     st_lock = threading.Lock()
     started = time.monotonic()
 
-    def quit_(reason: str) -> None:
+    closing = threading.Event()
+
+    def quit_(reason: str, still) -> None:
         with call_lock:   # no cortar una llamada en curso
+            if not still():   # entró una llamada o una sesión mientras se esperaba el lock
+                return
+            closing.set()
+            try:   # deja de aceptar antes de escribir: quien llegue ahora lanza otro
+                listener.close()
+            except OSError:
+                pass
             try:
                 engine.flush_index()
             except Exception:
@@ -278,9 +306,9 @@ def serve(repo: str) -> None:
             with st_lock:
                 clients, served, last = state["clients"], state["served"], state["last"]
             if clients == 0 and (served or now - started > _FIRST_CLIENT_S):
-                quit_("no sessions left")
+                quit_("no sessions left", lambda: state["clients"] == 0)
             if idle_s > 0 and now - last >= idle_s and not call_lock.locked():
-                quit_(f"{idle_s:.0f} s idle")
+                quit_(f"{idle_s:.0f} s idle", lambda: time.monotonic() - state["last"] >= idle_s)
 
     def handle(conn) -> None:
         try:
@@ -302,11 +330,22 @@ def serve(repo: str) -> None:
                 elif tool in handlers:
                     with call_lock:
                         try:
+                            conn.send_bytes(b'{"started": true}')
+                        except OSError:
+                            return
+                        try:
                             text = handlers[tool](args)
                         except Exception as e:   # error de uso legible: va al agente
                             ok, text = False, str(e)
-                    with st_lock:
-                        state["last"] = time.monotonic()
+                        with st_lock:
+                            state["last"] = time.monotonic()
+                        # la respuesta sale dentro del lock: la salida no puede colarse antes
+                        try:
+                            conn.send_bytes(json.dumps({"ok": ok, "text": text, "pid": pid,
+                                                        "mem": m._mem_mb()}).encode())
+                        except OSError:
+                            return
+                    continue
                 else:
                     ok, text = False, f"Unknown tool: {tool}"
                 try:
@@ -325,6 +364,8 @@ def serve(repo: str) -> None:
         try:
             conn = listener.accept()
         except (AuthenticationError, OSError, EOFError):
+            if closing.is_set():
+                time.sleep(60)   # quit_ termina el proceso
             continue   # cliente sin la clave o que se fue a medias
         with st_lock:
             state["clients"] += 1

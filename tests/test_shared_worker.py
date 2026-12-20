@@ -110,3 +110,37 @@ def test_direcciones_distintas_por_repo_y_iguales_sin_importar_mayusculas_en_win
     assert shared.address(str(a)) != shared.address(str(b))
     if sys.platform == "win32":
         assert shared.address(str(a)) == shared.address(str(a).upper())
+
+
+def test_tras_un_fallo_no_se_relanza_ni_se_espera_en_cada_llamada(tmp_path, monkeypatch):
+    from leo_code import engine
+    monkeypatch.setattr(engine, "_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(shared, "_CONNECT_S", 0.5)
+    lanzados = []
+    monkeypatch.setattr(shared.SharedWorkers, "_spawn", lambda self, repo: lanzados.append(repo))
+
+    class Propio:
+        idle_s = 0
+
+        def call(self, tool, args):
+            return True, "propio"
+
+    w = shared.SharedWorkers(5, Propio)
+    w.call("graph", {"repo_path": str(tmp_path)})
+    t = time.monotonic()
+    assert w.call("graph", {"repo_path": str(tmp_path)}) == (True, "propio")
+    assert time.monotonic() - t < 0.4 and len(lanzados) == 1
+
+
+def test_un_error_al_preparar_la_conexion_usa_el_hijo_propio(tmp_path, monkeypatch):
+    def falla(repo):
+        raise RuntimeError("carpeta ajena")
+    monkeypatch.setattr(shared, "address", falla)
+
+    class Propio:
+        idle_s = 0
+
+        def call(self, tool, args):
+            return True, "propio"
+
+    assert shared.SharedWorkers(5, Propio).call("graph", {"repo_path": str(tmp_path)}) == (True, "propio")
