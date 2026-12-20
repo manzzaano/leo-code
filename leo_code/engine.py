@@ -293,10 +293,13 @@ def prune_cache(now: float | None = None) -> tuple[int, int]:
                 continue
             for c in children:
                 m = _INDEX_FILE.fullmatch(c.name)
-                if (m and int(m.group(1) or 0) < _INDEX_FORMAT) or (
-                        ".tmp" in c.name and now - c.stat().st_mtime > _TMP_MAX_AGE_S):
-                    c.unlink()   # .tmp: escritura cortada (cliente que mata el servidor a medias)
-                    files += 1
+                try:   # uno que otro proceso renombra o borra entre listar y mirar no corta el resto
+                    if (m and int(m.group(1) or 0) < _INDEX_FORMAT) or (
+                            ".tmp" in c.name and now - c.stat().st_mtime > _TMP_MAX_AGE_S):
+                        c.unlink()   # .tmp: escritura cortada (cliente que mata el servidor a medias)
+                        files += 1
+                except OSError:
+                    continue
         except OSError:
             continue   # otro proceso escribiendo o borrando a la vez: ya se barrerá
     return files, dirs
