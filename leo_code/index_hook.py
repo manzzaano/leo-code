@@ -4,8 +4,12 @@ Hook `SessionStart` de Claude Code (lo instala `leo-mcp init --user`). El aviso 
 editar (guard_hook) nunca construye índice; sin este hook se quedaría mudo en un repo
 nuevo hasta que el agente llamara a get_context o graph.
 
+Y en ese mismo repo añade al contexto del agente cómo usar leo-mcp (F3, informe de uso
+09/12: en 56 sesiones ninguna llamada; las tools llegaban diferidas y la regla de usarlas no
+estaba en el CLAUDE.md de esa máquina). LEO_SESSION_HINT=0 lo calla.
+
 Reglas duras, todas con test:
-  · NADA en stdout: en SessionStart el stdout entra en el contexto del agente.
+  · En stdout SOLO esa indicación, y solo en un repo git: en SessionStart entra en el contexto.
   · NUNCA sale con código != 0 (payloads basura incluidos).
   · NO espera al indexado: lo lanza desacoplado y sale.
   · LEO_INDEX_HOOK=0 lo apaga.
@@ -13,6 +17,7 @@ Reglas duras, todas con test:
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -50,10 +55,21 @@ def run(payload: dict) -> list[str] | None:
     return cmd
 
 
+HINT = ("leo-mcp is connected and indexes this repository (exact call graph from the AST). "
+        "Its tools may be deferred: load them first with ToolSearch query "
+        '"select:mcp__leo-mcp__get_context,mcp__leo-mcp__graph". For any question about this '
+        "code, call get_context before grep or reading whole files; for definitions, callers, "
+        "impact and call paths use graph (where, who_calls, impact, trace, guard). When you "
+        "delegate code work to a subagent, tell it to use these two tools, without offering "
+        "grep as the fallback.")
+
+
 def main() -> int:
     from leo_code.guard_hook import read_payload   # UTF-8 también en Windows
     try:
-        run(read_payload())
+        if run(read_payload()) and os.getenv("LEO_SESSION_HINT") != "0":
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "SessionStart", "additionalContext": HINT}}))
     except BaseException:   # SystemExit(2) incluido: exit 2 es un bloqueo en Claude Code
         pass   # un fallo del hook no puede molestar al abrir sesión
     return 0

@@ -1,7 +1,8 @@
 """index_hook — al abrir sesión en un repo git, indexa en segundo plano.
 
 Se prueba también como PROCESO, que es como lo lanza Claude Code: en SessionStart lo
-que el hook escribe en stdout entra en el contexto del agente, así que debe callar.
+que el hook escribe en stdout entra en el contexto del agente, así que solo escribe, y
+solo en un repo git, cómo usar leo-mcp (F3).
 """
 
 import json
@@ -66,7 +67,9 @@ def test_como_proceso_el_indice_aparece_sin_esperarlo(tmp_path):
     cache = tmp_path / "cache"
     t0 = time.monotonic()
     p = _proceso(json.dumps({"cwd": str(repo)}), {"LEO_CACHE_DIR": str(cache)})
-    assert p.returncode == 0 and p.stdout == ""
+    ctx = json.loads(p.stdout)["hookSpecificOutput"]
+    assert p.returncode == 0 and ctx["hookEventName"] == "SessionStart"
+    assert "ToolSearch" in ctx["additionalContext"] and "get_context" in ctx["additionalContext"]
     assert time.monotonic() - t0 < 5, "no espera al indexado"
     # lo escribe el hijo desacoplado
     assert _espera(lambda: any(cache.glob("repos/*/index-v*.json.gz")), 60), \
@@ -98,3 +101,11 @@ def test_en_un_worktree_git_tambien_indexa(tmp_path, monkeypatch):
     lanzados = []
     monkeypatch.setattr(index_hook, "_spawn", lambda cmd: lanzados.append(cmd))
     assert index_hook.run({"cwd": str(tmp_path)}) is not None and len(lanzados) == 1
+
+
+def test_la_indicacion_se_calla_con_su_escotilla(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    p = _proceso(json.dumps({"cwd": str(repo)}),
+                 {"LEO_CACHE_DIR": str(tmp_path / "cache"), "LEO_SESSION_HINT": "0"})
+    assert p.returncode == 0 and p.stdout == ""
