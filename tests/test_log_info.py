@@ -70,3 +70,16 @@ def test_edicion_sin_nada_que_avisar_queda_en_el_log(rec, monkeypatch, tmp_path)
                "tool_input": {"file_path": str(f), "old_string": "return 1"}}
     assert guard_hook.run(payload, started=__import__("time").monotonic()) is None
     assert any(m == "checked a.py: no untested callers (map)" for m in rec)
+
+
+def test_si_no_se_puede_rotar_el_log_sigue_escribiendo(tmp_path, monkeypatch):
+    """Windows: otro proceso con el log abierto impide renombrarlo; antes se perdía todo."""
+    h = logging_config._SharedRotatingFileHandler(tmp_path / "l.log", maxBytes=50, backupCount=2,
+                                                 encoding="utf-8")
+    def no(*a):
+        raise PermissionError("abierto por otro proceso")
+    monkeypatch.setattr(h, "rotate", no)
+    for i in range(5):
+        h.emit(logging.LogRecord("leo", logging.INFO, "", 0, f"linea {i} " + "x" * 30, None, None))
+    h.close()
+    assert (tmp_path / "l.log").read_text(encoding="utf-8").count("linea") == 5
