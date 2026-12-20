@@ -418,7 +418,7 @@ def _build_guard_map(repo: str) -> None:
     if os.name == "nt":
         kw["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        out = subprocess.run([sys.executable, "-m", "leo_code.guard_hook", "--build-map", repo], **kw)
+        out = subprocess.run([sys.executable, "-P", "-m", "leo_code.guard_hook", "--build-map", repo], **kw)
         if out.returncode:
             raise RuntimeError((out.stderr or "").strip()[-300:] or f"exit {out.returncode}")
     except Exception as e:   # caché: un fallo deja el hook en su camino sin mapa

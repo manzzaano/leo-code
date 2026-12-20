@@ -38,7 +38,7 @@ def test_en_repo_git_lanza_el_indexado(tmp_path, monkeypatch):
     lanzados = []
     monkeypatch.setattr(index_hook, "_spawn", lambda cmd: lanzados.append(cmd))
     cmd = index_hook.run({"cwd": str(tmp_path)})
-    assert lanzados == [cmd] == [[sys.executable, "-m", "leo_code.cli", "index", str(tmp_path)]]
+    assert lanzados == [cmd] == [[sys.executable, "-P", "-m", "leo_code.cli", "index", str(tmp_path)]]
 
 
 def test_fuera_de_git_no_lanza_nada(tmp_path, monkeypatch):

@@ -104,3 +104,48 @@ def test_repo_path_punto_fuera_de_proyecto_pide_repo_path(sin_leo_repo, monkeypa
     _en(monkeypatch, sin_leo_repo)
     with pytest.raises(ValueError, match="not inside a git repository"):
         mcp_server._repo({"repo_path": "."})
+
+
+def _py(p: Path, body="def f():\n    return 1\n") -> Path:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(body, encoding="utf-8")
+    return p
+
+
+def _files(repo: Path) -> set[str]:
+    from leo_code.rag.indexer import Indexer
+    return {p.relative_to(repo).as_posix() for p in Indexer(hygiene=True)._list_files(repo)}
+
+
+def test_sin_git_no_entra_en_los_repos_anidados(tmp_path):
+    """F2: `Trabajo` con un Makefile suelto (o pasado como repo_path) se indexaba entero,
+    con las copias de los repos que tiene dentro."""
+    t = tmp_path / "Trabajo"
+    _py(t / "Makefile", "all:\n")
+    _py(t / "suelto.py")
+    for r in ("repos/central", "central-l02"):
+        (t / r / ".git").mkdir(parents=True)
+        _py(t / r / "mod.py")
+    assert mcp_server._is_project(str(t))          # el manifiesto la hace proyecto...
+    assert _files(t) == {"Makefile", "suelto.py"}  # ...pero sin los repos de dentro
+
+
+def test_carpeta_sin_git_enorme_da_error_legible(tmp_path, monkeypatch):
+    monkeypatch.setenv("LEO_MAX_WALK_FILES", "3")
+    for i in range(5):
+        _py(tmp_path / "big" / f"m{i}.py")
+    with pytest.raises(ValueError, match="not a git repository.*repo_path"):
+        _files(tmp_path / "big")
+
+
+def test_dentro_de_un_repo_git_los_repos_anidados_tampoco_entran(tmp_path):
+    import shutil
+    import subprocess
+    if not shutil.which("git"):
+        pytest.skip("sin git")
+    outer = tmp_path / "outer"
+    _py(outer / "t" / "propio.py")
+    _py(outer / "t" / "anidado" / "dentro.py")
+    subprocess.run(["git", "init", "-q", str(outer)], check=True)
+    subprocess.run(["git", "init", "-q", str(outer / "t" / "anidado")], check=True)
+    assert _files(outer / "t") == {"propio.py"}

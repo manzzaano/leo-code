@@ -144,11 +144,21 @@ class Indexer:
                 return [p for p in paths if p.is_file()]
         except (OSError, subprocess.TimeoutExpired):
             pass
+        # Sin git (carpeta con un manifiesto suelto, o repo_path a una carpeta de trabajo): un
+        # repo anidado es otro proyecto, como para git ls-files, y no se entra (F2, informe de
+        # uso 09/12: `Trabajo` con 7 copias de un repo dentro, 21.619 .py, gigas por sesión).
         skip = self._SKIP_DIRS | self._PRODUCT_SKIP_DIRS
+        cap = int(os.getenv("LEO_MAX_WALK_FILES", "50000") or 0)
         files = []
         for root, dirs, names in os.walk(repo):
-            dirs[:] = [d for d in dirs if d not in skip and not d.endswith(".egg-info")]
+            dirs[:] = [d for d in dirs if d not in skip and not d.endswith(".egg-info")
+                       and not os.path.exists(os.path.join(root, d, ".git"))]
             files.extend(Path(root) / n for n in names)
+            if cap and len(files) > cap:
+                raise ValueError(
+                    f"{repo} is not a git repository and has more than {cap:,} files, so it is "
+                    "not indexed. Pass repo_path with the project folder inside it "
+                    "(or raise LEO_MAX_WALK_FILES).")
         return files
 
     def _is_junk(self, path: Path) -> bool:

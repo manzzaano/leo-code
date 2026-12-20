@@ -200,7 +200,7 @@ def test_el_servidor_construye_el_mapa_en_un_proceso_hijo(motor):
     import unittest.mock
     with unittest.mock.patch.object(subprocess, "run", run):
         engine._build_guard_map(str(root))
-    assert lanzados and lanzados[0][1:4] == ["-m", "leo_code.guard_hook", "--build-map"]
+    assert lanzados and lanzados[0][1:5] == ["-P", "-m", "leo_code.guard_hook", "--build-map"]
     assert guard_hook._load_guard_map(str(root))["core.py:get_session"][0][0] == "lonely_writer"
 
 

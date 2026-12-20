@@ -45,7 +45,7 @@ def run(payload: dict) -> list[str] | None:
     # Un home con dotfiles en git: indexaría todo el home en cada sesión abierta ahí.
     if os.path.normcase(os.path.abspath(cwd)) == os.path.normcase(str(Path.home())):
         return None
-    cmd = [sys.executable, "-m", "leo_code.cli", "index", cwd]
+    cmd = [sys.executable, "-P", "-m", "leo_code.cli", "index", cwd]
     _spawn(cmd)
     return cmd
 

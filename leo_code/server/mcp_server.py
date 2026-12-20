@@ -478,7 +478,9 @@ class _Worker:
 
     def _send(self, tool: str, args: dict) -> dict | None:
         if self.proc is None or self.proc.poll() is not None:
-            self.proc = subprocess.Popen([sys.executable, "-m", "leo_code.server.worker"],
+            # -P: sin el cwd (el repo del usuario, quizá un clon ajeno) delante en sys.path,
+            # un `json.py` suyo taparía la stdlib dentro del hijo
+            self.proc = subprocess.Popen([sys.executable, "-P", "-m", "leo_code.server.worker"],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             log.info("worker started · pid %d", self.proc.pid)
         try:

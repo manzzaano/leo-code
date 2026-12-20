@@ -121,3 +121,26 @@ def test_semantica_apagada_por_defecto_aunque_este_instalada():
     out = subprocess.run([sys.executable, "-c", "from leo_code import engine; print(engine.SEMANTIC)"],
                          env=env, capture_output=True, text=True, timeout=60).stdout
     assert out.strip() == "False"
+
+
+def test_el_hijo_no_carga_modulos_del_repo_del_usuario(tmp_path):
+    """Un `json.py` en el repo (clon ajeno) no puede tapar la stdlib dentro del worker."""
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    (tmp_path / "app.py").write_text("def helper():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "json.py").write_text("raise SystemExit('json del repo cargado')\n", encoding="utf-8")
+    env = {**os.environ, "LEO_SEMANTIC": "0", "LEO_CACHE_DIR": str(tmp_path / "cache"),
+           "LEO_REPO": str(tmp_path), "PYTHONUTF8": "1",
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    params = StdioServerParameters(command=sys.executable, args=["-P", "-m", "leo_code.cli"],
+                                   env=env, cwd=str(tmp_path))
+
+    async def session():
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as s:
+                await s.initialize()
+                g = await s.call_tool("graph", {"op": "where", "symbol": "helper"})
+                assert not g.is_error, g.content[0].text
+
+    asyncio.run(asyncio.wait_for(session(), 120))
