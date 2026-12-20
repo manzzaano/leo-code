@@ -54,3 +54,8 @@ def test_import_local_y_asignacion_del_mismo_nombre():
     caller = next(c for c in g.caps.values() if c.name == "f")
     got = {(d.properties or {}).get("qualified") for _, ds in g._callees_of(caller) for d in ds}
     assert {"Mul.real", "Expr.real"} <= got
+
+
+def test_parametro_anotado_sigue_la_anotacion_aunque_se_tape_el_nombre():
+    # `x: arg` se lee en la firma, antes de `arg = p`: es la clase del módulo
+    assert _run("        arg = p\n        x.real()\n", "self, x: arg, p") == {"arg.real"}

@@ -108,3 +108,20 @@ def test_borra_temporales_viejos_de_escrituras_cortadas(cache):
     quedan = [_f(d / f"index-v{cur}.json.gz"), _f(d / f"index-v{cur}.json.gz.tmp456")]   # en curso
     assert engine.prune_cache() == (2, 0)
     assert not any(p.exists() for p in viejos) and all(p.exists() for p in quedan)
+
+
+def test_un_archivo_que_desaparece_a_medias_no_corta_el_barrido(cache, monkeypatch):
+    d = cache / "app-1234abcd"
+    _f(d / f"index-v{engine._INDEX_FORMAT}.json.gz")
+    roto = _f(d / "index.json.tmp1-1", age_days=1)
+    otro = _f(d / "index.json.tmp2-2", age_days=1)
+    viejo = _f(d / "index.json.gz")
+    unlink = type(roto).unlink
+
+    def falla(self, *a, **k):   # otro proceso lo renombró entre listar y borrar
+        if self.name == roto.name:
+            raise FileNotFoundError(self)
+        return unlink(self, *a, **k)
+    monkeypatch.setattr(type(roto), "unlink", falla)
+    assert engine.prune_cache() == (2, 0)
+    assert not otro.exists() and not viejo.exists()
