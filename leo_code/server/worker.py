@@ -8,6 +8,7 @@ siguiente, que recarga el índice del disco (django ~4 s).
 
 Protocolo, una línea JSON por mensaje: {"tool", "args"} → {"ok", "text", "mem"}.
 "__warmup__" precalienta el repo del cwd; "__exit__" o EOF escriben lo pendiente y salen.
+Con --shared, en vez de esto, sirve a varias sesiones el repo de LEO_REPO (shared.py).
 """
 import io
 import json
@@ -55,6 +56,10 @@ def main() -> None:
     from leo_code import engine
     from leo_code.logging_config import setup_logging
     setup_logging(log_dir=engine._CACHE_DIR / "logs")
+    if "--shared" in sys.argv[1:]:   # proceso del repo compartido entre sesiones (shared.py)
+        from leo_code.server import shared
+        shared.serve(os.path.abspath(os.environ["LEO_REPO"]))
+        return
     serve(io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8"), proto)
 
 
