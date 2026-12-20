@@ -365,8 +365,10 @@ def test_codex_snippet_is_valid_toml(capsys, tmp_path):
     parsed = tomllib.loads(body)
     srv = parsed["mcp_servers"]["leo-mcp"]
     assert srv["command"]
-    # installed binary (command = .../leo-mcp) or uvx from the repo (args end in leo-mcp)
-    assert "leo-mcp" in " ".join([srv["command"], *srv["args"]])
+    # installed binary (command = .../leo-mcp), uvx (args end in leo-mcp) or, with pip on
+    # Windows, python -m leo_code.cli (so `leo-mcp update` works with sessions open)
+    line = " ".join([srv["command"], *srv["args"]])
+    assert "leo-mcp" in line or line.endswith("-m leo_code.cli")
     # Codex corta el arranque a 10 s según su doc (30 s en su código actual); uvx en frío
     # tarda 9,6-10,8 s en llegar a `initialize` (medido 19/11 con caché vacía).
     assert srv["startup_timeout_sec"] >= 30

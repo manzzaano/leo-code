@@ -46,7 +46,8 @@ leo-mcp gives you this repository's real call graph, parsed from the AST (full A
 - For structural facts use graph. It is exact and cites file:line: where (definition), who_calls (direct callers), impact (everything that transitively depends on a symbol), trace (call path from A to B, including frontend fetch -> backend route), guard (impact plus which dependents have no tests).
 - Before changing a function's signature or behavior, run graph op=guard on it.
 - The graph is static: calls through WebSockets, subprocesses, queues, reflection or string-built dispatch are not edges.
-- who_calls and impact count calls only: a function used as a value (callback, dict entry) or as a decorator can show no callers. guard also counts Python references to it by name (not decorators, not TS/JS), so "no results" is not proof that nothing uses it."""
+- who_calls and impact count calls only: a function used as a value (callback, dict entry) or as a decorator can show no callers. guard also counts Python references to it by name (not decorators, not TS/JS), so "no results" is not proof that nothing uses it.
+- If the user asks to update, upgrade or reinstall leo-mcp, run `leo-mcp update` in a terminal: it detects how leo-mcp was installed and does the right thing."""
 
 _REPO_PROP = {"repo_path": {"type": "string",
                             "description": "Repository root. Defaults to the project the server was started in."}}
@@ -582,7 +583,17 @@ async def call_tool(_ctx, params: types.CallToolRequestParams) -> types.CallTool
             text = await asyncio.to_thread(handler, params.arguments or {})
     except Exception as e:
         return types.CallToolResult(content=[types.TextContent(type="text", text=str(e))], is_error=True)
+    global _update_told
+    if not _update_told:   # una vez por sesión: hay versión nueva y el agente se lo dice al usuario
+        from leo_code.update import notice
+        note = notice()
+        if note:
+            _update_told = True
+            text = f"{text}\n\n{note}"
     return types.CallToolResult(content=[types.TextContent(type="text", text=text)])
+
+
+_update_told = False
 
 
 server = Server("leo-mcp", version=__version__, instructions=INSTRUCTIONS,
@@ -752,6 +763,8 @@ async def main():
             if _worker.idle_s > 0:
                 threading.Thread(target=_worker.reap, daemon=True, name="worker-reaper").start()
         threading.Thread(target=_prune_cache, daemon=True, name="prune-cache").start()
+        from leo_code.update import refresh_bg
+        refresh_bg()   # PyPI, como mucho una vez al día; LEO_UPDATE_CHECK=0 lo apaga
         try:
             await server.run(read, write, server.create_initialization_options())
         finally:

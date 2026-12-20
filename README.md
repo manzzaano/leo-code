@@ -32,12 +32,32 @@ leo-mcp doctor                  # checks your setup and prints the config snippe
 leo-mcp init --user            # Claude Code: every repo, hooks included, nothing written in them
 ```
 
+Or in one line, which installs uv if needed and runs `leo-mcp init --user` when Claude Code is there:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/manzzaano/leo-code/main/install.sh | sh                          # macOS / Linux
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/manzzaano/leo-code/main/install.ps1 | iex"   # Windows
+```
+
 Just the server, no hooks: `claude mcp add leo-mcp -- leo-mcp`.
 
 Other clients: run `leo-mcp init --client opencode|cursor|codex` inside your project.
 
 Requirements: [uv](https://docs.astral.sh/uv/), which fetches Python for you. Without uv: `pip install leo-mcp` with Python ≥ 3.11. Or without installing anything: `claude mcp add leo-mcp -- npx -y leo-mcp`. On native Windows `npx` is a batch file and needs a shell: `claude mcp add leo-mcp -- cmd /c npx -y leo-mcp`.
 No API key: leo-mcp never calls an LLM. It parses your repo locally.
+
+## Updating
+
+```bash
+leo-mcp update
+```
+
+One command, however leo-mcp was installed (uv tool, pipx, pip). It updates in place and works with sessions open. It prints exactly what to do when it can't, for example with an npx/uvx setup. Re-running the one-line installer does the same: it notices leo-mcp is there and calls `leo-mcp update`. (`uv tool install leo-mcp` on its own only says it's already installed.) So "update", "upgrade" or "reinstall" all end in the same place, whoever asks and however they ask. The MCP server tells your agent so.
+
+- **You don't need to watch for releases.** leo-mcp checks PyPI at most once a day, in the background. When there is a newer version, the first answer of each session ends with a line telling the agent to tell you, with the command to run. Only the package name is sent; `LEO_UPDATE_CHECK=0` turns the check off. `leo-mcp update --check` asks right away.
+- **Sessions already open keep the old version until you restart them.** A running process can't swap its own code. New sessions use the new version at once.
+- **Nothing else to do.** The client config and the hooks point to the same command and the same Python, so they keep working. Old indexes are cleaned up by themselves: other formats right away, unused ones after 60 days, those of folders that no longer exist on the next sweep.
+- **On Windows, don't use `uv tool install --force` or `uv tool upgrade` with sessions open.** They rebuild the whole environment while its `python.exe` is in use, fail halfway and leave leo-mcp broken until you reinstall. `leo-mcp update` avoids that. With a pip install, Windows can't replace a `leo-mcp.exe` that is running. `leo-mcp update` checks first and, if it's in use, changes nothing and tells you what to run.
 
 ## What your agent gets
 
@@ -113,6 +133,7 @@ leo-mcp indexed C:\...\NEXUS  (build in 0.17s)
 | `LEO_MAX_FILE_KB` | `512` | skip source files larger than this |
 | `LEO_WATCH` | `1` | filesystem watcher; `0` falls back to re-scanning the tree (network mounts that drop events) |
 | `LEO_GUARD_HOOK` | `1` | the warning before an edit; `0` silences it without touching your settings |
+| `LEO_UPDATE_CHECK` | on | `0` stops the daily check for a new version on PyPI (only the package name is sent) |
 | `LEO_MCP_FROM` | `leo-mcp==<version>` | source `uvx` uses when the leo-mcp command isn't installed (local wheel, git URL) |
 
 
@@ -249,5 +270,7 @@ uv tool install leo-mcp
 leo-mcp doctor
 claude mcp add leo-mcp -- leo-mcp
 ```
+
+Para actualizar, siempre `leo-mcp update`, sea cual sea la instalación y aunque haya sesiones abiertas. leo-mcp avisa solo cuando sale una versión nueva: el agente te lo dice. Las sesiones ya abiertas siguen con la versión anterior hasta que las reinicias. Nada más: ni la configuración ni los índices necesitan que hagas nada.
 
 Requisitos: [uv](https://docs.astral.sh/uv/), o Python ≥ 3.11 con `pip install leo-mcp`. El índice vive en la caché de usuario, nunca dentro de tu proyecto. Los números y la metodología están arriba, con los comandos para reproducirlos. El caso de estudio completo está en [leosoftware.dev/sistemas/leo-mcp](https://leosoftware.dev/sistemas/leo-mcp).
