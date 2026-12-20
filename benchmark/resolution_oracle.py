@@ -137,7 +137,7 @@ def score_repo(repo: str, sample: int | None = None, seed: int = 0) -> dict:
         rel = Path(c.file_path).resolve().relative_to(root).as_posix()
         return f"{rel}:{(c.properties or {}).get('qualified') or c.name}"
 
-    sites = []                         # (caller, archivo, línea, columna, nombre)
+    sites = []                         # (caller, archivo, línea, columna, nombre, receptor, pos. del receptor)
     trees = {}
     for (path, line), c in defs.items():
         if path not in trees:
@@ -148,7 +148,9 @@ def score_repo(repo: str, sample: int | None = None, seed: int = 0) -> dict:
             continue
         for call in ast.walk(node):
             if isinstance(call, ast.Call) and isinstance(call.func, (ast.Name, ast.Attribute)):
-                sites.append((c, path, *_site(call.func), *call_form(call.func)))
+                v = getattr(call.func, "value", None)
+                rpos = (v.lineno, v.col_offset) if isinstance(v, ast.Name) else None
+                sites.append((c, path, *_site(call.func), *call_form(call.func), rpos))
     if sample and len(sites) > sample:
         # el índice no garantiza orden: sin ordenar, la misma semilla daba otra muestra
         sites.sort(key=lambda s: (str(s[1]), s[2], s[3]))
@@ -178,7 +180,18 @@ def score_repo(repo: str, sample: int | None = None, seed: int = 0) -> dict:
                     out.update(mro[mro.index(ck) + 1:] if sup else mro)
             reach_memo[ck, sup] = out
         return reach_memo[ck, sup]
-    for caller, path, line, col, name, recv in sites:
+    normf = {Path(c.file_path).resolve(): _norm(c.file_path) for c in caps.values() if c.file_path}
+
+    def recv_key(path, rpos):        # clase del receptor según jedi, en la jerarquía de leo
+        try:
+            kinds = scripts[path].infer(*rpos)
+        except Exception:
+            return None
+        ks = {f"{normf.get(Path(d.module_path).resolve())}\0{d.name}"
+              for d in kinds if d.type == "instance" and d.module_path}
+        return ks.pop() if len(ks) == 1 else None
+
+    for caller, path, line, col, name, recv, rpos in sites:
         if path not in scripts:
             scripts[path] = jedi.Script(path=str(path), project=project)
         try:
@@ -205,6 +218,16 @@ def score_repo(repo: str, sample: int | None = None, seed: int = 0) -> dict:
             gks = [cls_key(g) for g in gcaps if _bare(g.name) == name]
             tc = [t for t in tcaps if not any(shadowed(scope, ck, recv == "super()", gk, cls_key(t))
                                               for gk in gks)]
+            judge_err += len(tcaps) - len(tc)
+            tcaps, targets = tc, {qid(c) for c in tc}
+            if not targets:
+                continue
+        elif rpos and not targets <= {qid(d) for d in gcaps}:
+            # `x.save()` con x de clase C: lo mismo que arriba sobre la MRO de C, la clase que
+            # jedi infiere (django: `charlie = User()` → AbstractBaseUser.save; jedi, Model.save)
+            rk = recv_key(path, rpos)
+            gks = [cls_key(g) for g in gcaps if _bare(g.name) == name]
+            tc = [t for t in tcaps if not any(shadowed(scope, rk, False, gk, cls_key(t)) for gk in gks)]
             judge_err += len(tcaps) - len(tc)
             tcaps, targets = tc, {qid(c) for c in tc}
             if not targets:
