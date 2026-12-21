@@ -797,7 +797,8 @@ def _index_calls(caps, scope, callers, res, qref) -> None:
         else:
             pending.clear(); resolved.clear()
             pending += calls[props.get("n_calls", len(calls)):]
-            scope.resolve(c, forms, pending, resolved)
+            # clase Python: solo lo de su cuerpo fuera de los métodos (ver parser._own_forms)
+            scope.resolve(c, props.get("own_forms", forms), pending, resolved)
             for d in resolved.values():
                 res[_bare(d.name)].append(c)
             by_name = pending
