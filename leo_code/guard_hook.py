@@ -1,6 +1,6 @@
 """guard_hook — aviso antes de romper: el agente va a editar, leo mira quién depende.
 
-Hook `PreToolUse` de Claude Code sobre Edit|Write. Si el símbolo que se va a tocar
+Hook `PreToolUse` de Claude Code sobre Edit|Write|MultiEdit. Si el símbolo que se va a tocar
 tiene dependientes SIN test, se lo dice al agente (`additionalContext`) y al humano
 (`systemMessage`). En cualquier otro caso no dice nada.
 
@@ -73,8 +73,24 @@ def _line_of(path: Path, needle: str) -> int | None:
         return None
     idx = text.find(needle)
     if idx < 0:
+        # read_text deja \n; el old_string puede traer \r\n (archivo CRLF)
+        idx = text.find(needle.replace("\r\n", "\n"))
+    if idx < 0:
         return None
     return text.count("\n", 0, idx) + 1
+
+
+def _surely_absent(path: Path, needle: str) -> bool:
+    """¿Seguro que `needle` no está en el archivo? Solo entonces se calla: con un archivo que
+    no es UTF-8 o comillas tipográficas, no se puede saber y mejor avisar."""
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    if any(q in needle for q in "\u2018\u2019\u201c\u201d"):
+        return False
+    norm = text.replace("\r\n", "\n")
+    return needle.replace("\r\n", "\n") not in norm
 
 
 def _symbols_at(caps: list, path: Path, line: int | None) -> list:
@@ -320,9 +336,11 @@ def _from_map(gmap: dict, path: Path, line: int | None, repo: str) -> tuple[str,
 
 def run(payload: dict, started: float) -> dict | None:
     """El JSON a escribir, o None para callar. Sin efectos: así se puede testear directo."""
-    if payload.get("tool_name") not in ("Edit", "Write"):
+    if payload.get("tool_name") not in ("Edit", "Write", "MultiEdit"):
         return None
     tool_input = payload.get("tool_input") or {}
+    if not isinstance(tool_input, dict):
+        return None
     raw_path = tool_input.get("file_path")
     if not raw_path:
         return None
@@ -345,6 +363,16 @@ def run(payload: dict, started: float) -> dict | None:
     else:
         repos = _repo_candidates(path, cwd)
     old = tool_input.get("old_string")
+    edits = tool_input.get("edits")
+    if old is None and isinstance(edits, list) and edits and isinstance(edits[0], dict):
+        old = edits[0].get("old_string")   # MultiEdit: la primera edición dice qué se toca
+    if not isinstance(old, str) or not old:
+        old = None
+    elif _surely_absent(path, old):
+        # El Edit va a fallar (texto que no está): avisar del símbolo mayor del archivo,
+        # como si fuera un Write, señalaba a otro símbolo.
+        _log("info", "old_string not in %s: nothing to check", path)
+        return None
     for repo in repos:
         rel = Path(_rel(str(path), repo))
         if rel.is_absolute() or rel.parts[:1] == ("..",):

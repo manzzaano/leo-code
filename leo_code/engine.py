@@ -901,7 +901,24 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     # el corte a 5 de abajo: `CanActivate` (interface) no debe perder frente a N `canActivate`
     # y el identificador escrito tal cual va antes de sus partes: «delete_file» se expande a
     # «delete», y los N `delete` de django lo echaban del corte (medido: 19/40 → 40/40)
-    named.sort(key=lambda c: (not _written_identifier(c.name.split(".")[-1], query),
+    # `Model.save` / `QuerySet.filter` escritos así nombran ESE método: antes iba por el nombre
+    # base y con los N `save` de django el corte a 5 echaba el pedido; y la clase `QuerySet`
+    # (también nombrada) se comía el cuerpo y el `filter` pedido no salía.
+    dotted = set(re.findall(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", query))
+    owners = {d.rsplit(".", 1)[0].rsplit(".", 1)[-1] for d in dotted}
+
+    def _dotted_rank(c) -> int:
+        props = c.properties or {}
+        full = (f"{props['class']}.{c.name}" if props.get("class") and "." not in c.name else c.name)
+        if any(full == d or full.endswith("." + d) or d.endswith("." + full) and "." in full
+               for d in dotted):
+            return 0
+        return 2 if c.name in owners else 1
+    ranks = {c.id: _dotted_rank(c) for c in named} if dotted else {}
+    if 0 not in ranks.values():   # el método pedido no está (`Model.objects`): la clase manda
+        ranks = {}
+    named.sort(key=lambda c: (ranks.get(c.id, 1),
+                              not _written_identifier(c.name.split(".")[-1], query),
                               c.name.split(".")[-1] not in query))
     loose_match.sort(key=lambda c: (_demoted(c, query_parts),
                                     -len(query_parts & set(code_tokens(f"{c.name} {Path(c.file_path).stem}")))))

@@ -191,7 +191,7 @@ def _build_nodes_from_config(
             props["content"] = body
 
         if config.include_calls and c.calls:
-            props["calls"] = ", ".join(c.calls[:8])
+            props["calls"] = ", ".join(_names(c)[:8])
 
         if config.include_imports and c.imports:
             props["imports"] = ", ".join(c.imports[:8])
@@ -207,7 +207,7 @@ def _build_nodes_from_config(
 
         if i == 0 and config.include_callees:
             # Callees del target
-            for call in c.calls[:8]:
+            for call in _names(c)[:8]:
                 if call in all_by_name and call not in seen:
                     callee = all_by_name[call]
                     seen.add(callee.name)
@@ -222,7 +222,7 @@ def _build_nodes_from_config(
 
         if i == 0 and config.include_callers:
             # Callers del target
-            callers = [c2 for c2 in all_capsules if target.name in c2.calls]
+            callers = [c2 for c2 in all_capsules if target.name in _names(c2)]
             for caller in callers[:config.callers_limit]:
                 if caller.name not in seen:
                     seen.add(caller.name)
@@ -232,7 +232,7 @@ def _build_nodes_from_config(
                             "signature": caller.signature,
                             "file_path": caller.file_path,
                             "docstring": caller.docstring or "",
-                            "calls": ", ".join(caller.calls[:5]) if caller.calls else "",
+                            "calls": ", ".join(_names(caller)[:5]),
                         },
                     })
 
@@ -327,6 +327,12 @@ def _is_code_body(c: Capsule) -> bool:
             and not c.content.lstrip().startswith(("import ", "from ")))
 
 
+def _names(c) -> list[str]:
+    """Llamadas de `c` como nombres: `ruta.*:render` (import TS/JS, parser_ts._imports) y
+    `ruta.py:f` (refgraph) se muestran y se comparan por el nombre."""
+    return [x.rpartition(":")[2] if ":" in x else x for x in (c.calls or ())]
+
+
 def _compress_query(top_capsules: list[Capsule], budget_tokens: int, extra_bodies: int = 0) -> str:
     """Top-N adaptativo: primer resultado con cuerpo completo, `extra_bodies` más con
     cuerpo capado si caben, y el resto con firma+docstring."""
@@ -401,19 +407,21 @@ def _compress_query(top_capsules: list[Capsule], budget_tokens: int, extra_bodie
         if c.file_path and c.file_path != lead_file:
             props["file_path"] = c.file_path
         if c.calls:
-            props["calls"] = ", ".join(c.calls[:8])
+            props["calls"] = ", ".join(_names(c)[:8])
         if c.imports:
             props["imports"] = ", ".join(c.imports[:8])
         if "parametros" in c.properties:
             props["parametros"] = c.properties["parametros"]
         if "tipo_retorno" in c.properties:
             props["tipo_retorno"] = c.properties["tipo_retorno"]
-        node_chars = len(c.name) + len(c.signature or "") + len(c.docstring or "")
-        if total_chars + node_chars > char_budget:
-            break
         node = {"id": c.id, "name": c.name, "type": c.type, "properties": props}
-        parts.append(serialize_context([node]))
-        total_chars += node_chars
+        text = serialize_context([node])
+        # lo que de verdad ocupa: antes se contaba nombre+firma+docstring y con
+        # budget_tokens=50 salían ~150 tokens
+        if total_chars + len(text) > char_budget and parts:
+            break
+        parts.append(text)
+        total_chars += len(text)
 
     if not parts:
         return ""
@@ -423,11 +431,13 @@ def _compress_query(top_capsules: list[Capsule], budget_tokens: int, extra_bodie
     # Relaciones LLAMA — incluye todos los calls, no solo los que están en top_capsules
     edges = []
     for c in top_capsules:
-        for call in c.calls[:5]:
+        for call in _names(c)[:5]:
             edges.append(f"[{c.name}]-[CALLS]-[{call}]")
 
     if edges:
-        context += "\n---\n" + "\n".join(edges[:5])
+        tail = "\n---\n" + "\n".join(edges[:5])
+        if len(context) + len(tail) <= char_budget:   # las aristas, solo si caben
+            context += tail
 
     return context
 
@@ -523,7 +533,7 @@ def _compress_optimize(top_capsules: list[Capsule], all_capsules: list[Capsule])
             "file_path": c.file_path,
             "docstring": c.docstring or "",
             "lineas": c.properties.get("lineas", c.end_line - c.start_line + 1),
-            "calls": ", ".join(c.calls[:8]),
+            "calls": ", ".join(_names(c)[:8]),
         }
         if c.content:
             props["content"] = body

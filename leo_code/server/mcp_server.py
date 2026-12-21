@@ -440,6 +440,33 @@ def _raw_tokens(path: str) -> int:
         return 0
 
 
+_IDENT = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+_FILE_EXT = re.compile(r"\.(?:py|pyi|[cm]?[jt]sx?|go|rs|java|kt|rb|php|cs|cpp|c|h|hpp|swift|scala|"
+                       r"md|txt|json|toml|ya?ml|ini|cfg|html|css|sql|sh)$", re.IGNORECASE)
+
+
+def _unknown_identifiers(query: str, repo: str) -> list[str]:
+    """Identificadores escritos como tales (`snake_case`, `camelCase`, `A.b`) cuando NINGUNO
+    es un símbolo del índice. Las palabras corrientes y los nombres de archivo no cuentan."""
+    # `A.b` solo con clase en mayúscula (`Model.save`): `e.g.`, `request.META`, `self._x`,
+    # `www.example.com` no nombran un símbolo
+    idents = [t for t in _IDENT.findall(query)
+              if not _FILE_EXT.search(t)
+              and (t[:1].isupper() if "." in t
+                   else ("_" in t.strip("_") or re.search(r"[a-z][A-Z]", t)))]
+    if not idents:
+        return []
+    names: set = set()
+    for c in engine._repo_caps(engine._get_indexer(), repo):
+        names.add(c.name)
+        cls = (c.properties or {}).get("class")
+        if cls:
+            names.add(f"{cls}.{c.name}")
+    found = [t for t in idents if t in names or t.rsplit(".", 1)[-1] in names
+             or t.split(".", 1)[0] in names]
+    return [] if found else list(dict.fromkeys(idents))
+
+
 def _get_context(args: dict) -> str:
     _check_args(args)
     query = str(args.get("query") or "").strip()
@@ -483,6 +510,10 @@ def _get_context(args: dict) -> str:
               f"{result['capsules_total']:,} symbols indexed]\n"
               "[Extracted from the AST: the relevant symbols with their bodies. Answer from this; "
               "don't re-read these files unless you need exact lines that are missing.]\n\n")
+    missing = _unknown_identifiers(query, repo)
+    if missing:   # sin esto, `frobnicate_widget` daba otros símbolos como si fueran él
+        header += (f"[note: no symbol named {', '.join(f'`{_short(m, 60)}`' for m in missing[:3])} "
+                   "in the index; below is what matches the rest of the query]\n\n")
     sources = ("\n\n[sources already included: " + ", ".join(files) + "]") if files else ""
     footer = ('\n\n[more: get_context("<symbol>") for one symbol · graph for callers, impact, '
               "call paths and untested dependents]")

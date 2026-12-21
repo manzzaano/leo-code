@@ -294,6 +294,11 @@ def _hook_python_ok(settings_text: str, module: str) -> bool | None:
     return found
 
 
+# MultiEdit también edita: con "Edit|Write" esas ediciones salían sin aviso.
+_GUARD_MATCHER = "Edit|Write|MultiEdit"
+_OLD_MATCHERS = {"Edit|Write"}   # los que instalaban versiones anteriores: se actualizan
+
+
 def _install_hook(target: Path, event: str, matcher: str, module: str) -> int:
     """Añade un hook de leo a un settings.json de Claude Code, sin pisar lo que haya.
     Idempotente; si el intérprete cambió de sitio, re-apunta la entrada existente."""
@@ -314,8 +319,14 @@ def _install_hook(target: Path, event: str, matcher: str, module: str) -> int:
             continue   # una entrada que no entendemos: no es nuestra, y no se toca
         for h in group.get("hooks", []):
             if isinstance(h, dict) and f"-m {module}" in str(h.get("command", "")):
-                if h.get("command") != command:
+                # solo si el grupo es solo de leo: cambiarlo dispararía también hooks ajenos
+                ours = all(isinstance(x, dict) and "-m leo_code." in str(x.get("command", ""))
+                           for x in group.get("hooks", []))
+                stale = ours and group.get("matcher") in _OLD_MATCHERS and group.get("matcher") != matcher
+                if h.get("command") != command or stale:
                     h["command"] = command   # el entorno cambió de sitio: repuntar
+                    if stale:
+                        group["matcher"] = matcher
                     _write_json(target, data)
                     print(f"Updated the leo-mcp {event} hook in {target}")
                     return 0
@@ -332,7 +343,7 @@ def _install_hook(target: Path, event: str, matcher: str, module: str) -> int:
 def _install_guard_hook(root: Path) -> int:
     """Añade el hook PreToolUse al settings.json del proyecto, sin pisar lo que haya."""
     target = root / ".claude" / "settings.json"
-    code = _install_hook(target, "PreToolUse", "Edit|Write", "leo_code.guard_hook")
+    code = _install_hook(target, "PreToolUse", _GUARD_MATCHER, "leo_code.guard_hook")
     if code == 0:
         print("  It warns you before Claude edits a symbol whose dependents have no test, and"
               " stays quiet otherwise. It never blocks an edit. Turn it off with LEO_GUARD_HOOK=0"
@@ -427,7 +438,7 @@ def _init_user(args) -> int:
               " then run `leo-mcp init --user` again.")
         return 0
     target = _user_settings()
-    code = _install_hook(target, "PreToolUse", "Edit|Write", "leo_code.guard_hook")
+    code = _install_hook(target, "PreToolUse", _GUARD_MATCHER, "leo_code.guard_hook")
     if code:
         return code
     code = _install_hook(target, "SessionStart", "startup|resume", "leo_code.index_hook")

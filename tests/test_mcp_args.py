@@ -39,3 +39,23 @@ def test_op_enorme_no_vuelve_entera():
     with pytest.raises(ValueError) as e:
         m._graph({"op": "y" * 100_000, "symbol": "x"})
     assert len(str(e.value)) < 500
+
+
+def test_get_context_dice_si_el_identificador_no_existe(tmp_path, monkeypatch):
+    from leo_code import engine
+    monkeypatch.setattr(engine, "_CACHE_DIR", tmp_path / "cache")
+    for attr in ("_structural_at", "_generation", "_synced_at", "_save_timers"):
+        monkeypatch.setattr(engine, attr, {})
+    monkeypatch.setattr(engine, "_indexer", None)
+    monkeypatch.setattr(engine, "_WATCH", False)
+    monkeypatch.setattr(engine, "SEMANTIC", False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / "w.py").write_text("class Widget:\n    def render_widget(self):\n        return 1\n",
+                               encoding="utf-8")
+    out = m._get_context({"query": "frobnicate_widget", "repo_path": str(repo)})
+    assert "no symbol named `frobnicate_widget`" in out
+    for q in ("render_widget", "Widget.render_widget", "how does the widget render", "w.py",
+              "how e.g. the Widget works", "request.META in self._x", "www.example.com", "Widget.colour"):
+        assert "no symbol named" not in m._get_context({"query": q, "repo_path": str(repo)}), q
