@@ -64,9 +64,12 @@ class Capsule:
 
 
 # `content` comprimido en memoria: el código de los símbolos era la mayor parte de la RAM de
-# un índice (django: 61 MB de 72k símbolos; con zlib, 19,5 MB). Los cortos (atributos,
-# constantes) no ganan nada y se guardan tal cual. Lectura: ~4 µs por símbolo.
-_CZ_MIN = 256
+# un índice. Solo los largos: en django, desde 1024 caracteres son el 9 % de los símbolos y
+# 20,8 de los 26,4 MB que se ahorrarían comprimiéndolo todo. Coste: la reconstrucción en
+# frío lee el código de todos (frontera HTTP) y descomprimir los grandes suma ~1,3 µs por
+# símbolo (local, django: 15,1 → 16,5); subir el umbral apenas lo baja, porque lo caro son
+# los textos más grandes. Ver el presupuesto de la auditoría (e).
+_CZ_MIN = 1024
 
 
 class _Z(bytes):

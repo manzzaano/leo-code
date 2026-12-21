@@ -53,7 +53,7 @@ def test_content_largo_se_comprime_y_vuelve_igual():
     from leo_code.core import parser
     c = parser.Capsule(id="a", type="function", name="f", file_path="a.py", start_line=1,
                        end_line=1, language="python", signature="f", content="")
-    texto = "def f():\n    return 'ñ\udc80'\n" * 40
+    texto = "def f():\n    return 'ñ\udc80'\n" * 80
     parser._content_set(c, texto)
     assert type(c._cz) is parser._Z and len(c._cz) < len(texto)
     assert parser._content_get(c) == texto
