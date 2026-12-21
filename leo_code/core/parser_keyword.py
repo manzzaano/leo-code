@@ -44,7 +44,10 @@ def mask_parts(language: str) -> list[str] | None:
     if language == "shell":
         # `$#` y `${#x}` no son comentarios
         # heredoc `cat <<EOF … EOF` (no `<<<`, que es un here-string de una línea)
-        return [r"(?<!<)<<-?(?!<)[ \t]*(?P<sq>['\x22]?)(?P<shd>\w+)(?P=sq)[^\n]*\n[\s\S]*?"
+        # `$((1<<2))` / `1 << n` es aritmética: no tras valor, delimitador que empieza por letra,
+        # y no dentro de `(( … ))`
+        return [r"(?<![<\w)\]$])<<-?(?!<)[ \t]*(?P<sq>['\x22]?)(?P<shd>[A-Za-z_]\w*)(?P=sq)"
+                r"(?![^\n]*\)\))[^\n]*\n[\s\S]*?"
                 r"(?:^[ \t]*(?P=shd)[ \t]*$|\Z)",
                 _DQ, r"'[^'\n]*'", r"(?<![$\w{])#[^\n]*"]
     if language == "sql":
@@ -62,7 +65,8 @@ _RUBY_STMT = re.compile(r"(?:^|[=(;]|\|\||&&|\bthen\b)[ \t]*(?:if|unless|while|u
 _RUBY_LOOP = re.compile(r"^[ \t]*(?:while|until|for)\b.*\bdo\b")
 # `def x = expr` (endless) y `def x(a) = expr` no tienen `end`
 # (`def name=(v)` es un setter con cuerpo: el `=` va pegado al nombre)
-_RUBY_ENDLESS = re.compile(r"^[ \t]*def\s+[\w.]+[?!]?(?:\s*\([^)]*\)\s*|\s+)=(?![=~>(])")
+_RUBY_ENDLESS = re.compile(r"^[ \t]*def\s+(?:[\w.]+[?!]?|(?:\w+\.)?[-+*/%<>=!~^&|\[\]@]+)"
+                           r"(?:\s*\([^)]*\)\s*|\s+)=(?![=~>(])")
 _END = re.compile(_W + r"end\b(?!:)")
 
 _LUA_OPEN = re.compile(_W + r"(?:function|do|if|repeat)\b")
@@ -73,7 +77,7 @@ _EX_OPEN = re.compile(_W + r"(?:do\b(?!:)|fn\b)")
 _JL_OPEN = re.compile(_W + r"(?:function|macro|module|baremodule|struct|if|for|while|let|"
                       r"begin|try|do|quote)\b|" + _W + r"(?:abstract|primitive)\s+type\b")
 _JL_TOKEN = re.compile(r"[\[\]()]|" + _W + r"end\b")
-_CONT = re.compile(r"(?:[=+\-*/,|&<>(\[{]|\|>|&&|\|\|)\s*$")   # la línea sigue en la siguiente
+_CONT = re.compile(r"(?:[=+\-*/,|&<>(\[{?:]|\|>|&&|\|\|)\s*$")   # la línea sigue en la siguiente
 
 
 def _events(line: str, language: str, brackets: int) -> tuple[list[tuple[int, int]], int]:
@@ -157,7 +161,8 @@ def block_end(index: tuple[dict[int, int], set[int]], mlines: list[str], start: 
         if j > start and j in opening:
             return ends.get(j, j)
         # Julia `f(x) =\n    expr` o con paréntesis abiertos: la expresión sigue debajo
-        if head <= 0 and not (language == "julia" and _CONT.search(cur)):
+        # (las líneas en blanco no cortan la continuación)
+        if head <= 0 and not (language == "julia" and (_CONT.search(cur) or not cur.strip())):
             break
         j += 1
     return min(j, total) if language == "julia" else start

@@ -56,6 +56,22 @@ def test_comando_de_update_para_powershell(monkeypatch):
     monkeypatch.setattr(update.sys, "executable", r"C:\Users\Mi Usuario\venv\Scripts\python.exe")
     monkeypatch.setattr(update.os, "name", "nt")
     assert update._python_cmd(True).startswith('& "C:\\Users\\Mi Usuario')
-    assert update._python_cmd().startswith('"C:\\Users')
+    assert update._python_cmd().startswith('"C:/Users/Mi Usuario')   # bash: barras /
     monkeypatch.setattr(update.sys, "executable", r"C:\venv\python.exe")
     assert update._python_cmd(True) == r"C:\venv\python.exe -m leo_code.cli update"
+    assert update._python_cmd() == '"C:/venv/python.exe" -m leo_code.cli update'
+
+
+def test_remove_conserva_grupos_y_eventos_ajenos_vacios(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_ephemeral", lambda *a, **k: False)
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    assert _run(str(repo)) == 0
+    st = repo / ".claude" / "settings.json"
+    data = json.loads(st.read_text(encoding="utf-8"))
+    data["hooks"]["Stop"] = []
+    data["hooks"].setdefault("PreToolUse", []).append({"matcher": "y", "hooks": []})
+    st.write_text(json.dumps(data), encoding="utf-8")
+    assert _run("--remove", str(repo)) == 0
+    left = json.loads(st.read_text(encoding="utf-8"))["hooks"]
+    assert left == {"Stop": [], "PreToolUse": [{"matcher": "y", "hooks": []}]}

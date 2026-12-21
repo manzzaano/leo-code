@@ -13,6 +13,7 @@ import argparse
 import functools
 import json
 import os
+import re
 import platform
 import shutil
 import subprocess
@@ -474,15 +475,15 @@ def _remove_hooks(target: Path) -> int:
                 continue
             kept = [h for h in inner if not (isinstance(h, dict) and "-m leo_code." in str(h.get("command", "")))]
             removed += len(inner) - len(kept)
-            if kept:
+            if kept or len(kept) == len(inner):   # un grupo ajeno, aunque esté vacío, se queda
                 group["hooks"] = kept
                 kept_groups.append(group)
-        if kept_groups:
+        if kept_groups or not entries:
             hooks[event] = kept_groups
         else:
             del hooks[event]
     if removed:
-        if not hooks:
+        if not hooks and removed:
             del data["hooks"]
         _write_json(target, data)
         print(f"Removed {removed} leo-mcp hook(s) from {target}")
@@ -506,7 +507,8 @@ def _remove(args) -> int:
                 out = None
         if out is not None and out.returncode == 0:
             print("Removed leo-mcp from Claude Code (user scope).")
-        elif out is not None and "not found" in f"{out.stdout}{out.stderr}".lower():
+        elif out is not None and re.search(r"not found|no mcp server|does not exist",
+                                           f"{out.stdout}{out.stderr}", re.I):
             print("leo-mcp was not registered in Claude Code (user scope).")
         else:
             print("Unregister the MCP server by running:\n  claude mcp remove --scope user leo-mcp")
@@ -527,6 +529,8 @@ def _remove(args) -> int:
                 _write_json(target, data)
                 print(f"Removed leo-mcp from {target}")
     from leo_code import engine
+    if code:
+        return code   # algo no se pudo quitar: no decir que ya no está configurado
     print("\nleo-mcp is no longer configured here. To uninstall the package too:\n"
           "  uv tool uninstall leo-mcp      (or: pip uninstall leo-mcp)\n"
           f"The index cache can be deleted: {engine._CACHE_DIR}")

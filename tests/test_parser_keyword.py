@@ -200,3 +200,17 @@ def test_julia_multiline_signature_and_short_form():
 
 def test_shell_heredoc_brace():
     assert ("f", 1, 6) in _spans("f() {\n  cat <<EOF\n }\nEOF\n  echo hi\n}\n", "shell")
+
+
+def test_shell_arithmetic_shift_is_not_heredoc():
+    for expr in ("$((1<<2))", "$(( 1 << 3 ))", "$((a<<b))", "((x = 1<<n))"):
+        spans = _spans("a() {\n  x=" + expr + "\n  echo $x\n}\nb() {\n  echo hi\n}\n", "shell")
+        assert {("a", 1, 4), ("b", 5, 7)} <= spans, expr
+
+
+def test_ruby_endless_operator_def():
+    assert ("==", 2, 2) in _spans("class V\n  def ==(o) = x == o\n  def <<(o)\n    1\n  end\nend\n", "ruby")
+
+
+def test_julia_ternary_and_blank_continuation():
+    assert ("f", 1, 3) in _spans("f(x) = x < 0 ?\n\n  5 : 6\ng() = 1\n", "julia")

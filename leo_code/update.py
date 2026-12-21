@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -182,10 +183,12 @@ def _python_cmd(for_human: bool = False) -> str:
     PowerShell necesita `& ` delante (pegado tal cual daba ParserError: Token inesperado -m).
     El aviso al agente (for_human=False) va a bash, donde `&` sobra."""
     exe = sys.executable
-    if " " not in exe:
-        return f"{exe} -m leo_code.cli update"
-    if for_human and os.name == "nt":
-        return f'& "{exe}" -m leo_code.cli update'
+    if os.name == "nt":
+        if for_human:   # PowerShell, la consola por defecto
+            return f'& "{exe}" -m leo_code.cli update' if re.search(r"[\s&()';,@$`{}]", exe) \
+                else f"{exe} -m leo_code.cli update"
+        # el agente lo corre en bash (Git Bash): sin comillas los \ se pierden
+        exe = exe.replace("\\", "/")
     return f'"{exe}" -m leo_code.cli update'
 
 
