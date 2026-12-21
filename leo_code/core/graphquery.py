@@ -1149,6 +1149,7 @@ class GraphQuery:
                 nxt = self._callers_of(name)
             else:
                 nxt = self.callers_of_def(cur) if self._is_def(cur) else self._callers_of(cur.name)
+                nxt = list(nxt) + self._constructed_by(cur)
             for c in sorted({c.id: c for c in nxt}.values(), key=_pos):
                 if c.id in seen:
                     continue
@@ -1164,6 +1165,18 @@ class GraphQuery:
         if self.type_note(name):
             notes.append(TYPE_NOTE)
         return Proof("impact", name, cites, note=" · ".join(notes))
+
+    def _constructed_by(self, d) -> list:
+        """`C()` ejecuta `C.__init__`: quien construye la clase depende de su constructor.
+        La clase Python ya no cita las llamadas de sus métodos (parser._own_forms), así que
+        este salto se da aquí: la clase, y por ella quien la construye."""
+        props = d.properties or {}
+        cls = props.get("class")
+        if not cls or _bare(d.name) not in ("__init__", "__new__", "__post_init__") \
+                or "self_arg" not in props:
+            return []
+        return [c for c in self.defs_named(cls)
+                if c.file_path == d.file_path and c.id != d.id and "own_forms" in (c.properties or {})]
 
     def _hops(self, c, strict: bool = False) -> list[tuple]:
         """(def destino, exacta, nº de defs posibles) por llamada de `c`: las resueltas van a

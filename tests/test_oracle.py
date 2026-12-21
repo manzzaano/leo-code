@@ -79,3 +79,12 @@ def test_python_class_is_cited_only_for_its_own_body_calls():
     assert who("helper") == ["A", "m"]      # A por `X = helper()`, no por m
     assert "A" not in who("_rel")           # la clase A ya no cae en B._rel por su método m
     assert {"helper", "_rel"} <= set(by["A"].calls)   # la búsqueda sigue viéndolas todas
+
+
+def test_impact_reaches_who_constructs_the_class():
+    from leo_code.core.graphquery import GraphQuery
+    src = ("def targetf():\n    pass\n\nclass A:\n    def __init__(self):\n        targetf()\n\n"
+           "def user():\n    A()\n\ndef user2():\n    A()\n")
+    caps = extract_from_python(src, "x.py")
+    gq = GraphQuery({c.id: c for c in caps})
+    assert [c.name for c in gq.impact("targetf").cites] == ["__init__", "A", "user", "user2"]
