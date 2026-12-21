@@ -17,22 +17,36 @@ def mask_parts(language: str) -> list[str] | None:
     """Patrones de strings y comentarios de los lenguajes sin `//` ni `/* */` (None: el resto)."""
     if language == "ruby":
         return [r"^=begin\b[\s\S]*?(?:^=end\b[^\n]*|\Z)",
-                # heredoc: <<~EOS ... EOS (se tapa también el resto de la línea que lo abre)
-                r"<<[~-]?(?P<rq>['\x22`]?)(?P<rhd>[A-Z_]\w*)(?P=rq)[^\n]*\n[\s\S]*?(?:^[ \t]*(?P=rhd)\b|\Z)",
+                # heredoc: <<~EOS ... EOS (se tapa también el resto de la línea que lo abre);
+                # no tras un valor: `1<<SHIFT` es un desplazamiento
+                r"(?<![\w)\]])<<[~-]?(?P<rq>['\x22`]?)(?P<rhd>[A-Z_]\w*)(?P=rq)[^\n]*\n[\s\S]*?"
+                r"(?:^[ \t]*(?P=rhd)\b|\Z)",
+                # %q{…} %w[…] %r(…) %(…): un `#` o un `end` dentro no son código
+                r"(?<![\w)\]])%[qQwWiIrsx]?(?:\{[^}]*\}|\[[^\]]*\]|\([^)]*\)|<[^>]*>|\|[^|\n]*\||![^!\n]*!)",
+                # regex literal donde empieza una expresión (`=~ /end/`, `split(/#/)`)
+                r"(?<=[(,=~;|&!])[ \t]*/(?:\\.|[^/\\\n])+/[imxo]*",
+                r"(?<=\bwhen)[ \t]+/(?:\\.|[^/\\\n])+/[imxo]*",
                 _DQ, _SQ, r"#[^\n]*"]
     if language == "lua":
         return [r"--\[(?P<lc>=*)\[[\s\S]*?(?:\](?P=lc)\]|\Z)",
                 r"\[(?P<ls>=*)\[[\s\S]*?(?:\](?P=ls)\]|\Z)",
                 _DQ, _SQ, r"--[^\n]*"]
     if language == "elixir":
-        return [r'"""[\s\S]*?(?:"""|\Z)', r"'''[\s\S]*?(?:'''|\Z)", _DQ, _SQ, r"#[^\n]*"]
+        # sigils `~r/…/`, `~s(…)`, `~w[…]`, `~H"""…"""`: un `do`/`end`/`#` dentro no es código
+        sigil = (r"~[a-zA-Z]\w*(?:\x22\x22\x22[\s\S]*?(?:\x22\x22\x22|\Z)|'''[\s\S]*?(?:'''|\Z)"
+                 r"|/(?:\\.|[^/\\\n])*/|\((?:\\.|[^)\\])*\)|\[(?:\\.|[^\]\\])*\]|\{(?:\\.|[^}\\])*\}"
+                 r"|\|(?:\\.|[^|\\\n])*\||\x22(?:\\.|[^\x22\\])*\x22|'(?:\\.|[^'\\])*'|<(?:\\.|[^>\\])*>)[a-zA-Z]*")
+        return [sigil, r'"""[\s\S]*?(?:"""|\Z)', r"'''[\s\S]*?(?:'''|\Z)", _DQ, _SQ, r"#[^\n]*"]
     if language == "julia":
         # `A'` es trasponer: comilla simple solo como carácter ('a', '\n')
         return [r"#=[\s\S]*?(?:=#|\Z)", r'"""[\s\S]*?(?:"""|\Z)', _DQ,
                 r"'(?:\\.|[^'\\\n])'", r"#[^\n]*"]
     if language == "shell":
         # `$#` y `${#x}` no son comentarios
-        return [_DQ, r"'[^'\n]*'", r"(?<![$\w{])#[^\n]*"]
+        # heredoc `cat <<EOF … EOF` (no `<<<`, que es un here-string de una línea)
+        return [r"(?<!<)<<-?(?!<)[ \t]*(?P<sq>['\x22]?)(?P<shd>\w+)(?P=sq)[^\n]*\n[\s\S]*?"
+                r"(?:^[ \t]*(?P=shd)[ \t]*$|\Z)",
+                _DQ, r"'[^'\n]*'", r"(?<![$\w{])#[^\n]*"]
     if language == "sql":
         return [r"/\*[\s\S]*?(?:\*/|\Z)", r"'(?:''|[^'\n])*'", r"--[^\n]*"]
     return None
@@ -40,10 +54,11 @@ def mask_parts(language: str) -> list[str] | None:
 
 _W = r"(?<![\w.:$@])"   # palabra clave, no método (`x.end`), símbolo (`:end`) ni variable
 
-_RUBY_OPEN = re.compile(_W + r"(?:def|class|module|begin|case)\b|" + _W + r"do\b(?!:)")
+# `(?!:)`: `class: "x"` o `if: :ok` son claves de hash, no bloques
+_RUBY_OPEN = re.compile(_W + r"(?:def|class|module|begin|case|do)\b(?!:)")
 # if/unless/while/until/for abren bloque solo al empezar la sentencia (`x = if c`); a final
 # de línea son modificadores (`return if x`)
-_RUBY_STMT = re.compile(r"(?:^|[=(;]|\|\||&&|\bthen\b)[ \t]*(?:if|unless|while|until|for)\b")
+_RUBY_STMT = re.compile(r"(?:^|[=(;]|\|\||&&|\bthen\b)[ \t]*(?:if|unless|while|until|for)\b(?!:)")
 _RUBY_LOOP = re.compile(r"^[ \t]*(?:while|until|for)\b.*\bdo\b")
 # `def x = expr` (endless) y `def x(a) = expr` no tienen `end`
 # (`def name=(v)` es un setter con cuerpo: el `=` va pegado al nombre)
@@ -58,6 +73,7 @@ _EX_OPEN = re.compile(_W + r"(?:do\b(?!:)|fn\b)")
 _JL_OPEN = re.compile(_W + r"(?:function|macro|module|baremodule|struct|if|for|while|let|"
                       r"begin|try|do|quote)\b|" + _W + r"(?:abstract|primitive)\s+type\b")
 _JL_TOKEN = re.compile(r"[\[\]()]|" + _W + r"end\b")
+_CONT = re.compile(r"(?:[=+\-*/,|&<>(\[{]|\|>|&&|\|\|)\s*$")   # la línea sigue en la siguiente
 
 
 def _events(line: str, language: str, brackets: int) -> tuple[list[tuple[int, int]], int]:
@@ -140,10 +156,11 @@ def block_end(index: tuple[dict[int, int], set[int]], mlines: list[str], start: 
             - cur.count(")") - cur.count("]") - cur.count("}")
         if j > start and j in opening:
             return ends.get(j, j)
-        if head <= 0:
+        # Julia `f(x) =\n    expr` o con paréntesis abiertos: la expresión sigue debajo
+        if head <= 0 and not (language == "julia" and _CONT.search(cur)):
             break
         j += 1
-    return start
+    return min(j, total) if language == "julia" else start
 
 
 _DOLLAR = re.compile(r"\$(\w*)\$")
@@ -190,7 +207,7 @@ def sql_end(masked: str, pos: int, newlines: list[int], start: int) -> int:
 
 
 _HEADERS = {
-    "ruby": re.compile(r"(?m)^[ \t]*def\s+(?:self\.|[A-Z]\w*\.)?[\w?!=]+"),
+    "ruby": re.compile(r"(?m)^[ \t]*def\s+(?:\w+\.)?(?:[\w?!=]+|[-+*/%<>=!~^&|\[\]@]+)"),
     "lua": re.compile(r"(?m)^[ \t]*(?:local\s+)?function\s+[\w.:]+|^[ \t]*(?:local\s+)?[\w.:]+\s*=\s*function"),
     "elixir": re.compile(r"(?m)^[ \t]*(?:def|defp|defmacro|defmacrop|defguard|defguardp|defdelegate)\s+[\w?!]+"),
     "julia": re.compile(r"(?m)^[ \t]*(?:function|macro)\s+[\w.!]+|^[ \t]*\w+!?(?=\s*\([^()\n]*\)\s*=(?![=>]))"),
@@ -198,5 +215,7 @@ _HEADERS = {
 
 
 def strip_headers(block: str, language: str) -> str:
+    # relleno \x01, no espacios: `x = function` tapado con espacios dejaba un `(` suelto que
+    # parecía la llamada de la palabra anterior (`then(`)
     rx = _HEADERS.get(language)
-    return rx.sub(lambda m: " " * len(m.group(0)), block) if rx else block
+    return rx.sub(lambda m: "\x01" * len(m.group(0)), block) if rx else block

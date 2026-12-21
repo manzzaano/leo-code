@@ -55,7 +55,10 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
     "ruby": {
         # `def self.x` / `def Foo.x`, `x?`, `x!`, `x=`: antes el grupo 1 era `self.` (o None)
         # y casi todos los métodos se perdían (sinatra: 82 de 896)
-        "def": r"^[ \t]*def\s+(?:self\.|[A-Z]\w*\.)?(\w+[?!=]?)(?:\s*\((.*?)\))?",
+        "def": r"^[ \t]*def\s+(?:\w+\.)?(\w+[?!=]?)(?:\s*\((.*?)\))?",
+        # operadores: def ==(o), def [](k), def <=>(o), def -@
+        "op_def": (r"^[ \t]*def\s+(?:\w+\.)?(===?|!=|<=>|=~|!~|\[\]=?|[-+!~]@|<<|>>|<=|>=|\*\*"
+                   r"|[-+*/%<>!~^&|])\s*(?:\((.*?)\))?"),
         "class": r"^[ \t]*class\s+(?:\w+::)*([A-Z]\w*)(?:\s*<\s*([\w:]+))?",
         "module": r"^[ \t]*module\s+(?:\w+::)*([A-Z]\w*)",
         "require": r"require\s+['\"](.+?)['\"]",
@@ -126,7 +129,8 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "import": r"use\s+([\w:]+)",
     },
     "julia": {
-        "function": r"^[ \t]*function\s+([\w.]+!?)\s*(?:\{[^}\n]*\})?\s*\((.*?)\)",
+        # la lista de parámetros puede seguir en otra línea (`function f(a,\n b)`)
+        "function": r"^[ \t]*function\s+([\w.]+!?)\s*(?:\{[^}\n]*\})?\s*\(([^)\n]*)",
         "short": r"^[ \t]*(\w+!?)\s*\(([^()\n]*)\)\s*=(?![=>])",   # f(x) = x + 1
         "macro": r"^[ \t]*macro\s+(\w+)\s*\((.*?)\)",
         "struct": r"^[ \t]*(?:mutable\s+)?struct\s+(\w+)",
@@ -147,8 +151,8 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         # sin distinguir mayúsculas y con esquema (`public.foo`: antes se llamaba `public`)
         "function": (r"(?i)CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\s+"
                      r"(?:[\w\x22]+\.)?\x22?(\w+)\x22?\s*\((.*?)\)"),
-        "table": r"(?i)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[\w\x22]+\.)?\x22?(\w+)",
-        "view": r"(?i)CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(?:[\w\x22]+\.)?\x22?(\w+)",
+        "table": r"(?i)CREATE\s+(?:(?:GLOBAL\s+|LOCAL\s+)?TEMP(?:ORARY)?\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[\w\x22]+\.)?\x22?(\w+)",
+        "view": r"(?i)CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW\s+(?:[\w\x22]+\.)?\x22?(\w+)",
     },
 }
 
@@ -272,7 +276,9 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
     name = groups[0] if groups else ""
     if not name:
         return None
-    if language in ("lua", "elixir", "julia") and re.search(r"[.:]\w", name):
+    if language == "elixir":
+        name = name.rstrip(".")   # `alias A.B.{X, Y}`
+    if language in ("lua", "elixir", "julia") and ptype not in _IMPORT_TYPES and re.search(r"[.:]\w", name):
         # `function M.f` / `obj:m` / `defmodule A.B` / `function Base.show`: nombre y dueño
         head, name = re.split(r"[.:](?=[^.:]*$)", name, maxsplit=1)
         if ptype != "module":
@@ -511,7 +517,7 @@ def _find_calls_in_block(content: str, language: str) -> list[str]:
         "rust": r"(\w+)\s*\(",   # `println!(` no casa (el `!`): las macros no son llamadas
         "java": r"(\w+)\s*\(",
         # `x.metodo`, `metodo(` y `metodo arg` al empezar la sentencia (Ruby llama sin paréntesis)
-        "ruby": r"(?m)\.(\w+[?!]?)|(\w+[?!]?)\(|^[ \t]*(\w+[?!]?)(?:[ \t]+(?=[\w\x22':@\[])|[ \t]*$)",
+        "ruby": r"(?m)\.(\w+[?!]?)|(\w+[?!]?)\(|^[ \t]*(\w+[?!]?)(?:[ \t]+(?=[\w\x22':@\[])(?!(?:if|unless|while|until|and|or|rescue|then|do)\b)|[ \t]*$)",
         "c": r"(\w+)\s*\(",
         "cpp": r"(\w+)\s*\(",
         "csharp": r"(\w+)\s*\(",
@@ -522,10 +528,10 @@ def _find_calls_in_block(content: str, language: str) -> list[str]:
         "dart": r"(\w+)\s*\(",
         "lua": r"(\w+)\s*\(",
         "r": r"(\w+)\s*\(",
-        "elixir": r"(\w+)\s*\(",
+        "elixir": r"(\w+[?!]?)\s*\(",   # `valid?(`, `push!(`
         "haskell": r"(\w+)\s",
         "perl": r"(\w+)\s*\(",
-        "julia": r"(\w+)\s*\(",
+        "julia": r"(\w+!?)\s*\(",
         "objectivec": r"\[\w+\s+(\w+)",
         # la orden de cada sentencia (antes cualquier palabra seguida de espacio)
         "shell": r"(?m)(?:^|[;&|({`]|\$\()[ \t]*([A-Za-z_][\w-]*)",
@@ -540,7 +546,9 @@ def _find_calls_in_block(content: str, language: str) -> list[str]:
         stopwords |= {"Some", "Ok", "Err", "Box"}
     if language == "ruby":
         stopwords |= {"def", "end", "do", "then", "elsif", "unless", "until", "when", "in", "begin",
-                      "rescue", "ensure", "yield", "not", "and", "or", "class", "module", "puts"}
+                      "rescue", "ensure", "yield", "not", "and", "or", "class", "module", "puts",
+                      "next", "break", "retry", "redo", "private", "protected", "public", "true",
+                      "false", "nil", "self", "super", "__method__"}
     if language == "shell":
         stopwords |= {"then", "fi", "do", "done", "esac", "in", "function", "local", "export",
                       "declare", "readonly", "echo", "printf", "set", "shift", "true", "false",

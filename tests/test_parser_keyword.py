@@ -167,3 +167,36 @@ def test_sql_many_statements_is_linear():
         t = time.time()
         extract_generic(chunk * 5000, "a.sql", "sql")
         assert time.time() - t < 2, chunk
+
+
+def _spans(src, lang):
+    return {(c.name, c.start_line, c.end_line) for c in extract_generic(src, "a", lang)}
+
+
+def test_ruby_literals_and_hash_keys_do_not_break_blocks():
+    src = ("def a\n  link_to 'x', class: 'foo'\n  validates :x,\n    if: :ok\n  y = 1<<SHIFT\n"
+           "  z = %q{ end }\n  n = x =~ /end/\n  %w[a#b].each do |q|\n  end\nend\ndef b\nend\n")
+    assert {("a", 1, 10), ("b", 11, 12)} <= _spans(src, "ruby")
+
+
+def test_ruby_operator_and_receiver_defs():
+    names = {n for n, _, _ in _spans("class A\n  def ==(o)\n  end\n  def [](k)\n  end\n"
+                                     "  def obj.foo\n  end\nend\n", "ruby")}
+    assert {"==", "[]", "foo"} <= names
+
+
+def test_elixir_sigils_and_bang_calls():
+    caps = extract_generic("defmodule M do\n  def a do\n    x = ~r/ do /\n    s = ~s(end do)\n"
+                           "    valid?(x)\n  end\n  alias A.B.{X,Y}\nend\n", "a", "elixir")
+    a = next(c for c in caps if c.name == "a")
+    assert (a.start_line, a.end_line) == (2, 6) and "valid?" in a.calls
+    assert all(c.name for c in caps)
+
+
+def test_julia_multiline_signature_and_short_form():
+    assert {("f", 1, 4), ("g", 5, 6)} <= _spans("function f(a,\n   b)\n  push!(a, b)\nend\n"
+                                                 "g(x) =\n    x + 1\n", "julia")
+
+
+def test_shell_heredoc_brace():
+    assert ("f", 1, 6) in _spans("f() {\n  cat <<EOF\n }\nEOF\n  echo hi\n}\n", "shell")
