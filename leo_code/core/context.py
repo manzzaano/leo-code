@@ -2,7 +2,7 @@
 
 
 # Claves de properties que el parser guarda en español; el agente lee la salida en inglés.
-_LABELS = {"parametros": "Params", "tipo_retorno": "Returns", "lineas": "Lines"}
+_LABELS = {"parametros": "Params", "tipo_retorno": "Returns", "lineas": "Lines", "file_path": "File"}
 
 
 def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
@@ -47,7 +47,6 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
 
         # Header
         lines.append(f"## {name} ({ntype})")
-        lines.append("")
 
         # Props from properties dict + root fields
         props_source = node.get("properties", {}) or {}
@@ -57,6 +56,14 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
         # cuerpo real.
         content_body = props_source.get("content")
         local_skip = skip_keys | {"content"}
+        # La firma ya dice parámetros y retorno: repetirlos era ~15% de metadatos por símbolo.
+        if props_source.get("signature") or node.get("signature"):
+            local_skip |= {"parametros", "tipo_retorno"}
+        # Funciones cortas sin docstring: el parser guarda el código como docstring (para
+        # buscar); mostrarlo es repetir el cuerpo o 120 chars de código como si fueran doc.
+        doc = str(props_source.get("docstring") or "").lstrip()
+        if doc.startswith(("def ", "async def ", "@")) and f"def {name}(" in doc:
+            local_skip |= {"docstring"}
 
         # Build ordered output
         for k in target_keys:
@@ -64,11 +71,13 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
             v = props_source.get(k) or node.get(k)
             if v and k not in local_skip:
                 v_str = str(v).replace("\n", " ").strip()
+                if k == "calls":   # `save, save, get` → `save, get`
+                    v_str = ", ".join(dict.fromkeys(x.strip() for x in v_str.split(",")))
                 if len(v_str) > 120:
                     v_str = v_str[:117] + "..."
                 # Format key name
                 key_label = _LABELS.get(k) or k.replace("_", " ").title()
-                lines.append(f"**{key_label}:** {v_str}")
+                lines.append(f"{key_label}: {v_str}")
 
         # Any remaining props in properties dict
         for k, v in props_source.items():
@@ -77,7 +86,7 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
                 if len(v_str) > 120:
                     v_str = v_str[:117] + "..."
                 key_label = _LABELS.get(k) or k.replace("_", " ").title()
-                lines.append(f"**{key_label}:** {v_str}")
+                lines.append(f"{key_label}: {v_str}")
 
         if content_body:
             body_str = str(content_body)
@@ -85,7 +94,6 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
             # protege de un productor sin cap, no decide el tamaño del contexto.
             if len(body_str) > 8000:
                 body_str = body_str[:8000] + "\n# ... [truncated]"
-            lines.append("**Content:**")
             lines.append(f"```\n{body_str}\n```")
 
         lines.append("")  # Blank line between entities

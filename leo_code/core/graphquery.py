@@ -19,7 +19,7 @@ import builtins
 import re
 import sys
 from bisect import bisect_left, bisect_right
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from itertools import groupby
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -58,6 +58,20 @@ class Proof:
     cites: list[Cite] = field(default_factory=list)
     edges: list[tuple[str, str]] = field(default_factory=list)  # (origen, destino) por arista usada
     note: str = ""  # una línea al pie (where: "imported in N files")
+    shown: int = 0  # citas detalladas (0 = todas); el resto se resume por archivo
+
+    def _rest(self) -> list[str]:
+        """Las citas que no se detallan, contadas por archivo: impact de un nombre común
+        eran ~200 líneas (3,8k tokens de mediana) y where `__init__` en django 31k."""
+        rest = self.cites[self.shown:] if self.shown else []
+        if not rest:
+            return []
+        # Por (repo, archivo): con boundary entre repos la misma ruta relativa no se suma
+        files = Counter((c.repo, c.file) for c in rest)
+        top = ", ".join(f"{f}{f' [{r}]' if r else ''} ({n})" for (r, f), n in files.most_common(8))
+        return [f"  … +{len(rest)} more in {len(files)} file(s): {top}"
+                + (", …" if len(files) > 8 else "")
+                + ". Narrow with symbol=\"Class.method\" or path/file.py:name"]
 
     @property
     def found(self) -> bool:
@@ -68,7 +82,8 @@ class Proof:
             miss = f"[{self.kind}] no results for '{self.query}'."
             return f"{miss}\n  {self.note}" if self.note else miss
         head = f"[{self.kind}] {self.query} — {len(self.cites)} result(s), with proof:"
-        lines = [head] + [f"  · {c}" for c in self.cites]
+        lines = [head] + [f"  · {c}" for c in (self.cites[:self.shown] if self.shown else self.cites)]
+        lines += self._rest()
         if self.edges:
             lines.append("  edges: " + " → ".join(
                 dict.fromkeys([self.edges[0][0]] + [e[1] for e in self.edges])))
@@ -76,6 +91,10 @@ class Proof:
             lines.append(f"  {self.note}")
         return "\n".join(lines)
 
+
+# Citas detalladas por respuesta: el resto va resumido por archivo (el total sigue exacto).
+IMPACT_SHOWN = 25
+WHERE_SHOWN = 30
 
 _JS_FAMILY = {"javascript", "typescript", "js", "ts", "jsx", "tsx"}
 
@@ -1034,7 +1053,8 @@ class GraphQuery:
                          sig=" ".join((c.signature or "").split())[:160])
                  for c in (sorted(defs, key=_is_aux_path) if defs else hits)]
         n_imp = len({c.file_path for c in hits if _is_import(c)}) if defs else 0
-        return Proof("where", name, cites, note=f"imported in {n_imp} files" if n_imp else "")
+        return Proof("where", name, cites, note=f"imported in {n_imp} files" if n_imp else "",
+                     shown=WHERE_SHOWN)
 
     def type_note(self, name: str) -> str:
         return TYPE_NOTE if any(c.type == "type_def" for c in self._resolve(name)) else ""
@@ -1164,7 +1184,12 @@ class GraphQuery:
             notes.append(f"{n_aux} of them in tests/benchmarks")
         if self.type_note(name):
             notes.append(TYPE_NOTE)
-        return Proof("impact", name, cites, note=" · ".join(notes))
+        # Producto antes que tests/benchmarks (orden estable: BFS dentro de cada grupo). En
+        # django `impact QuerySet.filter` tenía 159 tests de 200 y tapaban las 25 visibles.
+        aux = {c.id for c in order if _is_aux_path(c)}
+        keyed = sorted(zip(order, cites), key=lambda p: p[0].id in aux)
+        cites = [c for _, c in keyed]
+        return Proof("impact", name, cites, note=" · ".join(notes), shown=IMPACT_SHOWN)
 
     def _constructed_by(self, d) -> list:
         """`C()` ejecuta `C.__init__`: quien construye la clase depende de su constructor.
