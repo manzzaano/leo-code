@@ -115,7 +115,9 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
     },
     "swift": {
         "function": r"func\s+(\w+)\s*(?:" + _JG + r")?\s*\(" + _JPARAMS + r"\)",
-        "class": r"\b(?:class|actor|protocol|enum)[ \t]+" + _NOTNAME + r"(\w+)",
+        # `class func f(` / `class var x` son miembros de tipo, no una clase
+        "class": (r"\b(?:class|actor|protocol|enum)[ \t]+" + _NOTNAME
+                  + r"(?!(?:func|var|let|subscript|init|override|final|static)\b)(\w+)"),
         "struct": r"struct\s+(\w+)(?:\s*:\s*\w+)?",
         # `extension Foo` agrupa métodos de Foo: dueño para `Foo.bar`
         "extension": r"^[ \t]*(?:(?:public|internal|private|fileprivate)[ \t]+)?extension[ \t]+(?:\w+\.)*(\w+)",
@@ -123,7 +125,7 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
     },
     "kotlin": {
         # `fun <T> f(`, `fun String.ext(`, `fun List<X>.f(`; parámetros en varias líneas
-        "function": (r"\bfun\s+(?:" + _JG + r"\s*)?(?:[\w.]+(?:" + _JG + r")?\??\.)?(\w+)\s*\("
+        "function": (r"\bfun\s+(?:" + _JG + r"\s*)?(?:[\w.]+(?:" + _JG + r")?\??\.)?(\w+|`[^`\n]+`)\s*\("
                      + _JPARAMS + r"\)"),
         "class": r"\b(?:class|interface|object)[ \t]+" + _NOTNAME + r"(\w+)",
         "import": r"import\s+([\w.]+)",
@@ -220,7 +222,9 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
 
     module_name = Path(file_path).stem
     capsules = []
-    seen_lines: set[int] = set()
+    # una definición por línea y clase de símbolo: `class A { void M() {} }` o
+    # `interface I { fun x() }` perdían la clase (o el método) por compartir línea
+    seen_lines: set[tuple[int, bool]] = set()
     lines = content.split("\n")
     # Lenguajes de llaves: los símbolos, el fin del cuerpo y las llamadas se buscan con
     # strings y comentarios tapados (mismas posiciones). Antes un `"func Bogus() {"` era una
@@ -242,13 +246,14 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
         for match in re.finditer(pattern, src, re.MULTILINE):
             lineno = bisect_right(newlines, match.start() - 1) + 1
 
-            if lineno in seen_lines and ptype not in ("import", "require", "include", "using"):
+            key = (lineno, ptype in _CLASS_PTYPES)
+            if key in seen_lines and ptype not in ("import", "require", "include", "using"):
                 continue
 
             if _is_comment(lines, lineno, language):
                 continue
 
-            seen_lines.add(lineno)
+            seen_lines.add(key)
             cap = _build_capsule(match, ptype, language, file_path, module_name, content, lineno, lines,
                                  masked, pairs, newlines, mlines, kw_index)
             if cap:
@@ -259,6 +264,8 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
 
 
 _OWNER_TYPES = {"class"}
+_CLASS_PTYPES = {"class", "struct", "interface", "enum", "impl", "trait", "module", "type", "mod",
+                 "record", "table", "view", "extension", "object"}
 
 
 _RUST_MOD = re.compile(r"[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s")
@@ -291,7 +298,8 @@ def attach_owner_classes(caps: list[Capsule]) -> None:
             stack.pop()
         if (c.type in _METHOD_TYPES and stack and stack[-1].type in _OWNER_TYPES
                 and not _RUST_MOD.match(stack[-1].content or "")             # Rust `mod tests`
-                and (not step or _indent(c) == _indent(stack[-1]) + step)):
+                and (not step or _indent(c) == _indent(stack[-1]) + step
+                     or c.start_line == stack[-1].start_line)):   # `class A { void M() {} }`
             props = c.properties if c.properties is not None else {}
             if not props.get("class") and "." not in c.name and stack[-1].name != c.name:
                 props["class"] = stack[-1].name
@@ -377,10 +385,14 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
         head, name = re.split(r"[.:](?=[^.:]*$)", name, maxsplit=1)
         if ptype != "module":
             owner = re.split(r"[.:]", head)[-1]
+    if language == "kotlin" and name.startswith("`"):
+        name = name.strip("`")   # fun `returns 200 when ok`()
     reserved = {"if", "for", "while", "switch", "return", "throw", "else", "catch"}
     if language not in _KEYWORD_DEF:
         reserved |= {"new", "case", "default"}
-    if name in reserved:
+    # tras `function`/`fun`/`func` el nombre puede ser cualquiera (PHP `public function catch(`)
+    keyword_named = language in ("php", "kotlin", "swift", "scala") and ptype == "function"
+    if name in reserved and not keyword_named:
         return None
 
     params = (groups[1] if len(groups) > 1 else "") or ""   # grupo opcional: None

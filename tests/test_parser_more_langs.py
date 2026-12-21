@@ -78,3 +78,13 @@ def test_review_csharp_repeated_modifiers_is_linear():
     t = time.time()
     extract_generic("public " * 20000, "a", "csharp")
     assert time.time() - t < 2
+
+
+def test_same_line_class_and_method_backticks_and_keyword_names():
+    assert ("function", "x", 1, 1, "I") in _s("interface I { fun x() }\n", "kotlin")
+    assert ("class", "S", 1, 1, None) in _s("struct S: P { func f() {} }\n", "swift")
+    assert "func" not in {c[1] for c in _s("class P {\n    class func canInit(x: Int) -> Bool {\n    }\n}\n", "swift")}
+    k = _s("class T {\n  @Test fun `returns 200 when ok`() {\n    foo()\n  }\n}\n", "kotlin")
+    assert ("function", "returns 200 when ok", 2, 4, "T") in k
+    php = {c[1] for c in _s("<?php\nclass P {\n  public function catch($e) {\n  }\n}\nif ($a) {}\n", "php")}
+    assert php == {"P", "catch"}
