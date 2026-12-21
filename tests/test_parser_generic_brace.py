@@ -167,3 +167,16 @@ def test_raw_verbatim_heredoc_and_hash_comments():
     rs = 'fn alpha() {\n    let b = br#"}"#; let r = r"\\"; callz();\n}\nfn beta() { other() }\n'
     by = _by(extract_generic(rs, "a.rs", "rust"))
     assert (by["alpha"][0].end_line, by["alpha"][0].calls) == (3, ["callz"])
+
+
+def test_unclosed_raw_strings_are_linear_and_heredoc_crlf():
+    import time
+    from leo_code.core.parser_generic import _mask
+    for lang, chunk in (("cpp", 'x=R"(a;\n'), ("php", "x=<<<EOT\n"), ("rust", 'x=br#"a;\n'),
+                        ("rust", 'r##"a \n')):
+        t = time.time()
+        _mask(chunk * 5000, lang)
+        assert time.time() - t < 1, lang
+    php = "<?php\r\nfunction alpha() {\r\n$h = <<<EOT\r\n{ x\r\nEOT;\r\n callz();\r\n}\r\n"
+    by = _by(extract_generic(php, "a.php", "php"))
+    assert (by["alpha"][0].end_line, by["alpha"][0].calls) == (7, ["callz"])
