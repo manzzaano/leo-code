@@ -234,3 +234,18 @@ def test_scala3_indentation_blocks():
     assert by["deposit"] == (4, 6, ["logIt"], "Account") and by["show"][3] == "Account"
     assert by["Main"][:2] == (11, 13) and by["main"] == (12, 13, ["run"], "Main")
     assert by["Old"] == (15, 17, [], None)
+
+
+def test_scala_and_nested_classes_parse_linearly():
+    import time
+    from leo_code.core.parser_generic import extract_generic
+    cases = [
+        ("class A:\n" + "".join(f"  def f{i} = call{i}(1)\n" for i in range(20000)), "scala"),
+        ("".join("  " * i + f"class C{i}:\n" + "  " * (i + 1) + "def m = zz(1)\n" for i in range(150)), "scala"),
+        ("object A:\n" + "".join(f"  object B{i}:\n    def a = xx(1)\n    def b = yy(2)\n" for i in range(5000)), "scala"),
+        ("class A {\n" + "".join(f"  fun f{i}() = call{i}(1)\n" for i in range(20000)) + "}\n", "kotlin"),
+    ]
+    t = time.perf_counter()
+    for src, lang in cases:
+        extract_generic(src, "a", lang)
+    assert time.perf_counter() - t < 12   # antes: 11 s el primero y 13 s el segundo

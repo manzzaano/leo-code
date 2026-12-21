@@ -5,7 +5,7 @@ Para lenguajes sin patterns específicos, usa heurística de indentación.
 """
 
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 from leo_code.core.parser import Capsule, _make_id
@@ -240,6 +240,8 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
     if mlines is not None and language != "sql":
         from leo_code.core.parser_keyword import block_ends
         kw_index = block_ends(mlines, language)   # una pasada por archivo
+    elif language == "scala" and masked is not None:
+        kw_index = _indent_index(masked.split("\n"))   # Scala 3: una pasada por archivo
     else:
         kw_index = None
     # línea de un offset por bisección: contar "\n" desde el principio en cada símbolo era
@@ -275,6 +277,21 @@ def _match_name(match: re.Match) -> str:
     return next((g for g in match.groups() if g), match.group(0)).strip("`")
 
 
+def _find_word(line: str, word: str) -> int | None:
+    """Posición de `word` en `line` sin letras, dígitos, `_` ni `$` pegados (sin compilar
+    una regex por nombre: con miles de miembros, compilarlas era la mitad del tiempo)."""
+    if not word:
+        return None
+    i = line.find(word)
+    while i >= 0:
+        before = line[i - 1] if i else " "
+        after = line[i + len(word)] if i + len(word) < len(line) else " "
+        if not (before.isalnum() or before in "_$") and not (after.isalnum() or after in "_$"):
+            return i
+        i = line.find(word, i + 1)
+    return None
+
+
 def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, masked: str | None,
                      pairs: dict[int, int] | None, newlines: list[int]) -> None:
     """Llamadas de una clase = las de su cuerpo fuera de sus funciones y de sus clases
@@ -288,39 +305,65 @@ def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, maske
     text = masked if masked is not None else "\n".join(lines)
     starts = [0] + [n + 1 for n in newlines]
     off = lambda ln: starts[ln - 1] if ln - 1 < len(starts) else len(text)
-    members = [c for c in caps if c.type == "function" or c.type == "class"]
+    members = sorted((c for c in caps if c.type == "function" or c.type == "class"),
+                     key=lambda c: (c.start_line, -c.end_line))
+    member_starts = [m.start_line for m in members]
+    spans: dict[str, tuple[int, int]] = {}
+
+    def span_of(m: Capsule) -> tuple[int, int]:
+        if m.id in spans:
+            return spans[m.id]
+        span = None
+        if pairs is not None:
+            a = off(m.start_line)
+            hit = _find_word(text[a:off(m.start_line + 1)], m.name.strip("`"))
+            if hit is not None:
+                o = text.find("{", a + hit, off(m.end_line + 1))
+                if o >= 0 and pairs.get(o, o) < off(m.end_line + 1):
+                    end = pairs.get(o, o) + 1
+                    if end < off(m.end_line):   # `= try {…}\n finally {…}`: hasta su última línea
+                        end = off(m.end_line + 1)
+                    # desde el principio de la línea si antes del nombre solo hay la
+                    # cabecera (`int Function(int) f(`: `Function(` no es una llamada de la clase)
+                    head = re.sub(r"\bFunction\s*(?:<[^>\n]*>)?\s*\([^()\n]*\)|@[\w.:]+(?:\s*\([^()\n]*\))?",
+                                  "", text[a:a + hit])   # y las anotaciones
+                    # `val x = reg(object : R { fun m() {…} })`: la cabecera tiene `=`/`(`,
+                    # y `reg(` sí es de la clase
+                    span = (a if not re.search(r"[;{}(=]", head) else a + hit, end)
+        if span is None:   # sin llaves o sin cuerpo: sus líneas enteras
+            span = (off(m.start_line), off(m.end_line + 1))
+        spans[m.id] = span
+        return span
+
     for k in (c for c in caps if c.type == "class" and c.end_line > c.start_line):
-        inner = [m for m in members if m is not k and k.start_line <= m.start_line and m.end_line <= k.end_line
-                 and (m.type == "function" or m.start_line > k.start_line)]
-        if not inner:
-            continue
+        # miembros por bisección y solo los de fuera: lo de un miembro anidado ya lo tapa el
+        # que lo contiene (antes, carácter a carácter y todos: cúbico con clases anidadas)
+        i0 = bisect_left(member_starts, k.start_line)
+        i1 = bisect_right(member_starts, k.end_line)
         lo, hi = off(k.start_line), off(k.end_line + 1)
-        buf = list(text[lo:hi])
-        for m in inner:
-            span = None
-            if pairs is not None:
-                a = off(m.start_line)
-                hit = re.search(r"(?<![\w$])" + re.escape(m.name.strip("`")) + r"(?![\w$])",
-                                text[a:off(m.start_line + 1)])
-                if hit:
-                    o = text.find("{", a + hit.start(), off(m.end_line + 1))
-                    if o >= 0 and pairs.get(o, o) < off(m.end_line + 1):
-                        end = pairs.get(o, o) + 1
-                        if end < off(m.end_line):   # `= try {…}\n finally {…}`: hasta su última línea
-                            end = off(m.end_line + 1)
-                        # desde el principio de la línea si antes del nombre solo hay la
-                        # cabecera (`int Function(int) f(`: `Function(` no es una llamada de la clase)
-                        head = re.sub(r"\bFunction\s*(?:<[^>\n]*>)?\s*\([^()\n]*\)|@[\w.:]+(?:\s*\([^()\n]*\))?",
-                                      "", text[a:a + hit.start()])   # y las anotaciones
-                        # `val x = reg(object : R { fun m() {…} })`: la cabecera tiene `=`/`(`,
-                        # y `reg(` sí es de la clase
-                        span = (a if not re.search(r"[;{}(=]", head) else a + hit.start(), end)
-            if span is None:   # sin llaves o sin cuerpo: sus líneas enteras
-                span = (off(m.start_line), off(m.end_line + 1))
-            for i in range(max(span[0], lo), min(span[1], hi)):
-                if buf[i - lo] != "\n":
-                    buf[i - lo] = " "
-        own = "".join(buf)
+        cut: list[tuple[int, int]] = []
+        for m in members[i0:i1]:
+            if m is k or m.end_line > k.end_line or (m.type != "function" and m.start_line == k.start_line):
+                continue
+            x, y = span_of(m)
+            x, y = max(x, lo), min(y, hi)
+            if y <= x:
+                continue
+            if cut and x <= cut[-1][1]:
+                if y > cut[-1][1]:
+                    cut[-1] = (cut[-1][0], y)
+                continue
+            cut.append((x, y))
+        if not cut:
+            continue
+        parts, pos = [], lo
+        for x, y in sorted(cut):
+            if x > pos:
+                parts.append(text[pos:x])
+            parts.append(re.sub(r"[^\n]+", " ", text[max(x, pos):y]))
+            pos = max(pos, y)
+        parts.append(text[pos:hi])
+        own = "".join(parts)
         if language in _KW_LANGS:
             from leo_code.core.parser_keyword import strip_headers
             own = strip_headers(own, language)
@@ -528,8 +571,7 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
             if ctype == "function":
                 end_lineno = max(lineno, bisect_right(newlines or [], max(stop, match.end()) - 1) + 1)
             if language == "scala":   # Scala 3: `class A:` / `def f =` con el cuerpo indentado
-                ind_end = _indent_block_end(masked.split("\n") if mlines is None else mlines, lineno,
-                                            bisect_right(newlines or [], match.end() - 1) + 1)
+                ind_end = _indent_block_end(kw_index, lineno, bisect_right(newlines or [], match.end() - 1) + 1)
                 if ind_end > end_lineno:
                     end_lineno = ind_end
                     stop = (newlines[end_lineno - 1] if newlines and end_lineno - 1 < len(newlines)
@@ -607,28 +649,55 @@ def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = Fal
     return close
 
 
-def _indent_block_end(mlines: list[str], lineno: int, head_line: int) -> int:
-    """Fin de un bloque por indentación (Scala 3): la cabecera acaba en `:`, `=`, `=>` o
-    `with` en la línea donde acaba la cabecera y la siguiente con texto está más
-    sangrada que la declaración. Llega a la última línea más sangrada (y a su `end X`)."""
-    ind = lambda t: len(t) - len(t.lstrip(" \t"))
-    base = ind(mlines[lineno - 1])
-    for h in range(head_line, min(head_line, len(mlines)) + 1):
-        t = mlines[h - 1].rstrip()
-        if not re.search(r"(?:[:=]|=>|\bwith)$", t) or re.search(r"::$", t):
+def _indent_index(lines: list[str]) -> tuple[list[str], list[int], list[int]]:
+    """(líneas, sangría, fin) por archivo: `fin[i]` = última línea con texto (1-based) del
+    bloque más sangrado que la línea i+1. Una pasada con pila: antes cada declaración
+    recorría su bloque (cuadrático con miles de `def` en un `object` o clases anidadas)."""
+    ind = [len(t) - len(t.lstrip(" \t")) if t.strip() else -1 for t in lines]
+    ends = list(range(1, len(lines) + 1))
+    stack: list[int] = []
+    last = 0
+    for j, d in enumerate(ind):
+        if d < 0:
             continue
-        end, j = h, h
-        while j < len(mlines):
-            t2 = mlines[j]
-            if t2.strip():
-                if ind(t2) <= base:
-                    if ind(t2) == base and re.match(r"\s*end\b", t2):
-                        end = j + 1
-                    break
+        while stack and ind[stack[-1]] >= d:
+            ends[stack.pop()] = last
+        stack.append(j)
+        last = j + 1
+    for i in stack:
+        ends[i] = last
+    for i, e in enumerate(ends):
+        ends[i] = max(e, i + 1)
+    return lines, ind, ends
+
+
+def _indent_block_end(index, lineno: int, head_line: int) -> int:
+    """Fin de un bloque por indentación (Scala 3): la cabecera acaba en `:`, `=`, `=>` o
+    `with` en la línea donde acaba la cabecera y la siguiente con texto está más sangrada
+    que la declaración. Llega a la última línea más sangrada (y a su `end X`)."""
+    if not index or head_line > len(index[0]):
+        return lineno
+    lines, ind, ends = index
+    t = lines[head_line - 1].rstrip()
+    if not re.search(r"(?:[:=]|=>|\bwith)$", t) or t.endswith("::"):
+        return lineno
+    base = ind[lineno - 1]
+    if ind[head_line - 1] <= base:   # el bloque cuelga de la línea donde acaba la cabecera
+        end = ends[head_line - 1]    # (`def f(\n  a: A\n)(b: B): T =` cierra a la sangría del def)
+    else:                            # cabecera más sangrada: hasta volver a la del def
+        end, j = head_line, head_line
+        while j < len(lines) and (ind[j] < 0 or ind[j] > base):
+            if ind[j] >= 0:
                 end = j + 1
             j += 1
-        return end if end > h else lineno
-    return lineno
+    if end <= head_line:
+        return lineno
+    j = end   # `end X` a la misma sangría que la declaración
+    while j < len(lines) and ind[j] < 0:
+        j += 1
+    if j < len(lines) and ind[j] == base and re.match(r"\s*end\b", lines[j]):
+        end = j + 1
+    return end
 
 
 def _header_has_eq(masked: str, pos: int, i: int) -> bool:
@@ -663,7 +732,7 @@ _CONT_START = ("{", "->", "=", ":", ".", "where", "throws", "rethrows", "async",
 
 def _decl_continues(masked: str, nl: int) -> bool:
     """¿La declaración sigue tras el salto de línea `nl`? (lenguajes sin `;`)"""
-    before = masked[:nl].rstrip(" \t\r\x01")
+    before = masked[max(0, nl - 200):nl].rstrip(" \t\r\x01")   # no el archivo entero: cuadrático
     if before.endswith(_CONT_END):
         return True
     rest = masked[nl + 1:nl + 200].lstrip(" \t\r\n\x01")
@@ -697,7 +766,7 @@ def _body_open(masked: str, pos: int, expr_eq: bool = False, no_semi: bool = Fal
                 if j < n and masked[j] == "{":
                     return j
                 nl = masked.find("\n", i)
-                semi = masked.find(";", i)
+                semi = masked.find(";", i, n)   # acotado como el resto (Scala apenas usa `;`)
                 # `= a +\n    b`: la expresión sigue mientras la línea acabe en operador
                 while nl >= 0 and (semi < 0 or nl < semi) and nl < n and _decl_continues(masked, nl):
                     nl = masked.find("\n", nl + 1)
