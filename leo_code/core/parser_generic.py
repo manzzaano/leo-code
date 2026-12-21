@@ -303,7 +303,10 @@ def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, maske
                 if hit:
                     o = text.find("{", a + hit.start(), off(m.end_line + 1))
                     if o >= 0 and pairs.get(o, o) < off(m.end_line + 1):
-                        span = (a + hit.start(), pairs.get(o, o) + 1)
+                        end = pairs.get(o, o) + 1
+                        if end < off(m.end_line):   # `= try {…}\n finally {…}`: hasta su última línea
+                            end = off(m.end_line + 1)
+                        span = (a + hit.start(), end)
             if span is None:   # sin llaves o sin cuerpo: sus líneas enteras
                 span = (off(m.start_line), off(m.end_line + 1))
             for i in range(max(span[0], lo), min(span[1], hi)):
@@ -571,9 +574,19 @@ def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = Fal
         while m := _EXPR_CHAIN.match(masked, close + 1):
             eol = masked.find("\n", m.end())
             j = masked.find("{", m.end(), eol if eol >= 0 else len(masked))
-            if j < 0 or pairs.get(j, j) <= close:
+            if j < 0:   # `.toTypedArray()` / `else c()` sin bloque: hasta el fin de su línea
+                close = (eol if eol >= 0 else len(masked)) - 1
+                continue
+            if pairs.get(j, j) <= close:
                 break
             close = pairs.get(j, j)
+        # cuerpo de expresión (`= …{…} + y()`): lo que sigue a la `}` en su línea es suyo
+        if re.search(r"(?<![=!<>])=(?![=>])", masked[pos:i]):
+            eol = masked.find("\n", close)
+            semi = masked.find(";", close, eol if eol >= 0 else len(masked))
+            stop = semi if semi >= 0 else (eol if eol >= 0 else len(masked))
+            if masked[close + 1:stop].strip():
+                close = stop - 1
     return close
 
 
@@ -634,7 +647,18 @@ def _body_open(masked: str, pos: int, expr_eq: bool = False, no_semi: bool = Fal
                 end = min(ends) if ends else len(masked)
                 # `fun a() = run {` / `= Foo.bar(x) {`: la línea acaba abriendo una lambda
                 # que es el cuerpo; hasta su `}`
-                tail = masked[i:end].rstrip()
+                # `= if (a) { b() }\n else {…}`, `= xs.map { it } + y()`: el primer bloque a
+                # profundidad 0 de la expresión; `_brace_end` sigue la cadena y su línea
+                d = 0
+                for k in range(i + 1, end):
+                    ch2 = masked[k]
+                    if ch2 in "([":
+                        d += 1
+                    elif ch2 in ")]":
+                        d = max(0, d - 1)
+                    elif ch2 == "{" and d == 0:
+                        return k
+                tail = masked[i:end].rstrip()   # `= F(x.map(v) {`: la lambda abierta al final
                 if tail.endswith("{") and end == nl:
                     return i + len(tail) - 1
                 return -end - 1

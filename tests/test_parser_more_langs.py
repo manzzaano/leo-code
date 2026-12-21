@@ -155,3 +155,15 @@ def test_scala_defs_without_parens():
     by = {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", "scala")}
     assert by["size"] == (2, 4, ["compute"]) and by["name"] == (5, 5, ["build"])
     assert by["toString"] == (6, 6, ["render"]) and by["isEmpty"] == (7, 7, []) and by["O"][2] == []
+
+
+def test_expression_bodies_one_line_blocks_and_tails():
+    from leo_code.core.parser_generic import extract_generic
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    k = spans("fun f() = if (a) { bone() }\n else { cone() }\nfun z() { yone() }\n", "kotlin")
+    assert k["f"] == (1, 2, ["bone", "cone"]) and k["z"] == (3, 3, ["yone"])
+    k = spans("fun b() = listOf(1).map { it } + other()\nfun z() { yone() }\n", "kotlin")
+    assert k["b"] == (1, 1, ["listOf", "other"])
+    s = spans("object O {\n  def f = try { aone() }\n  finally { bone() }\n  def z = zone()\n}\n", "scala")
+    assert s["f"] == (2, 3, ["aone", "bone"]) and s["O"][2] == []

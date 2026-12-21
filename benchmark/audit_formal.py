@@ -129,9 +129,11 @@ def check_d(repos):
                 f"guardián review peor {g_worst*1000:.0f}ms (<2s)")
 
 
-# reconstrucción / calibración: 22,8-24,2 en local (21/12, el absoluto varió 18,2-21,9); 1,5×.
+# reconstrucción / calibración: 18,7 en CI (27b6362) y 22,8-24,2 en local (21/12; el absoluto
+# varió 18,2-21,9 en local y 16,1-24,6 en CI). 1,5× lo de CI: una ralentización de 1,5× salta.
 # Un O(n²) lo pasa de largo; perder la caché HTTP lo caza (e2) por proporción.
-_E_REL_LIMIT = 36.0
+_E_REL_LIMIT = 28.0
+_E_SLOW_CAP = 1.6   # el límite absoluto se estira como mucho esto (ruido visto: 24,6/16,1 = 1,53)
 
 
 def check_e(repos):
@@ -228,7 +230,7 @@ def check_e(repos):
     # tiempos y el cociente no cambia; una regresión de complejidad (O(n²), perder la caché)
     # sube solo la reconstrucción y salta en los dos.
     rel = per_symbol / max(calib, 1e-9)
-    slow = max(1.0, per_symbol / budget) if rel <= _E_REL_LIMIT else 1.0   # cuánto va lenta la máquina
+    slow = min(_E_SLOW_CAP, max(1.0, per_symbol / budget)) if rel <= _E_REL_LIMIT else 1.0
     ok = (per_symbol <= budget * slow and per_edit <= budget_edit * slow and ratio <= 0.35
           and incremental and not inline_write)
     return ok, (f"{Path(repo).name}, {n:,} símbolos: reconstrucción "
