@@ -30,3 +30,29 @@ def test_rust_and_ruby_methods_have_class(tmp_path):
     assert _caps(tmp_path, "a.rs", "struct Foo;\nimpl Foo {\n  fn bar(&self) {}\n}\nfn free() {}\n") \
         == {("function", "bar"): "Foo", ("function", "free"): None, ("class", "Foo"): None}
     assert _caps(tmp_path, "a.rb", "class Foo\n  def bar\n  end\nend\n")[("function", "bar")] == "Foo"
+
+
+def test_owner_class_review_cases(tmp_path):
+    java = _caps(tmp_path, "B.java", "class Outer {\n    static final Comparator<String> CMP = new Comparator<String>() {\n"
+                 "        public int compare(String a, String b) {\n            return 0;\n        }\n    };\n"
+                 "    void ok() {\n    }\n}\n")
+    assert java[("function", "compare")] is None and java[("function", "ok")] == "Outer"
+    assert ("function", "alternate") not in _caps(tmp_path, "S.java",
+                                                   "@interface S {\n    String[] alternate() default {};\n}\n")
+    rs = _caps(tmp_path, "b.rs", "struct Foo;\nimpl<'a> Iterator for &'a Foo {\n    fn next(&mut self) {}\n}\n"
+               "mod tests {\n    fn t() {}\n}\n")
+    assert rs[("function", "next")] == "Foo" and rs[("function", "t")] is None
+    rb = _caps(tmp_path, "b.rb", "module Sinatra\n  module Helpers\n    def error\n    end\n  end\nend\n")
+    assert rb[("function", "error")] == "Helpers"
+
+
+def test_loose_call_does_not_cross_languages():
+    from leo_code.core.graphquery import GraphQuery
+    from leo_code.core.parser_generic import extract_generic
+    from leo_code.core.parser import extract_from_python
+    py = extract_from_python("def foo():\n    pass\n\ndef caller(x):\n    x.foo()\n", "a.py")
+    java = extract_generic("class J {\n    void foo() {\n    }\n}\n", "J.java", "java")
+    gq = GraphQuery({c.id: c for c in py + java})
+    caller = next(c for c in py if c.name == "caller")
+    _, groups = gq._hop_groups(caller, strict=True)
+    assert all(t.language == "python" for g in groups for t in g)

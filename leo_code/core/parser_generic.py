@@ -39,7 +39,8 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "struct": r"(?:pub\s+)?struct\s+(\w+)(?:<[^>]+>)?",
         "enum": r"(?:pub\s+)?enum\s+(\w+)",
         # `impl fmt::Display for Foo` es de Foo (antes se llamaba `fmt`)
-        "impl": r"impl\s*(?:<[^{]*?>)?\s+(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?(?:&\s*(?:mut\s+)?|dyn\s+)?(?:[\w]+::)*(\w+)",
+        "impl": (r"impl\s*(?:<[^{]*?>)?\s+(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?"
+                 r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?|dyn\s+)?(?:[\w]+::)*(\w+|\[[^\]\n]*\]|\([^)\n]*\))"),
         "mod": r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*\{",
         "trait": r"(?:pub\s+)?trait\s+(\w+)",
         "use": r"use\s+(.+?);",
@@ -50,7 +51,7 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "pkg_method": (r"^[ \t]*(?:(?:static|final|abstract|synchronized|native|default)\s+)*"
                        r"(?:<[^>\n]+>\s+)?(?!(?:return|new|else|throw|case|yield|package|import|record|class|interface|enum)\b)"
                        r"[A-Za-z_][\w.]*(?:<[^>\n]*>)?(?:\[\])*\s+(\w+)\s*\(([^)\n]*)\)"
-                       r"(?=[^;{=\n]*\{)"),
+                       r"(?!\s*default\b)(?=[^;{=\n]*\{)"),
         "class": r"(?:public\s+)?(?:abstract\s+)?class\s+(\w+)",
         "interface": r"(?:public\s+)?interface\s+(\w+)",
         "enum": r"(?:public\s+)?enum\s+(\w+)",
@@ -219,6 +220,14 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
 
 
 _OWNER_TYPES = {"class"}
+
+
+_RUST_MOD = re.compile(r"[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s")
+
+
+def _indent(c: Capsule) -> int:
+    first = (c.content or "").split("\n", 1)[0]
+    return len(first) - len(first.lstrip(" \t"))
 _METHOD_TYPES = {"function", "method"}
 
 
@@ -231,13 +240,19 @@ def attach_owner_classes(caps: list[Capsule]) -> None:
                    # en la misma línea, clase y luego método antes que una función interna
                    key=lambda c: (c.start_line, -c.end_line, c.type not in _OWNER_TYPES,
                                   c.type != "method"))
+    # un método es miembro directo de su clase: un nivel de sangría más. Más hondo cuelga de
+    # algo que no es cápsula (clase anónima `new X() {`, `object`, `struct` interno) o de una
+    # clase cuyo rango aproximado acabó antes (Ruby): mejor sin clase que con la de fuera
+    step = min((_indent(c) for c in spans if _indent(c) > 0), default=0)
     stack: list[Capsule] = []
     for c in spans:
         while stack and stack[-1].end_line < c.start_line:
             stack.pop()
         while stack and stack[-1].end_line < c.end_line:   # rangos aproximados que se cruzan
             stack.pop()
-        if c.type in _METHOD_TYPES and stack and stack[-1].type in _OWNER_TYPES:
+        if (c.type in _METHOD_TYPES and stack and stack[-1].type in _OWNER_TYPES
+                and not _RUST_MOD.match(stack[-1].content or "")             # Rust `mod tests`
+                and (not step or _indent(c) == _indent(stack[-1]) + step)):
             props = c.properties if c.properties is not None else {}
             if not props.get("class") and "." not in c.name and stack[-1].name != c.name:
                 props["class"] = stack[-1].name

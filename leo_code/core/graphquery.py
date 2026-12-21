@@ -1191,8 +1191,11 @@ class GraphQuery:
             for n in dict.fromkeys(loose):
                 if n in names or not self._edge_ok(c, n):
                     continue
-                groups.append([t for t in self._call_targets(n) if t.type == "method"
-                               or "class" in (t.properties or {}) or _norm(t.file_path) in mods])
+                # cada destino de la familia del que llama: `x.foo()` de Python no va al `foo`
+                # de un método Java solo porque también exista un `foo` en Python
+                groups.append([t for t in self._call_targets(n) if _same_family(c, t) and (
+                    t.type == "method" or "class" in (t.properties or {})
+                    or _norm(t.file_path) in mods)])
         return resolved, groups
 
     def _call_targets(self, name: str) -> list:
