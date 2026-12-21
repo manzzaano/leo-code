@@ -277,18 +277,20 @@ def _match_name(match: re.Match) -> str:
     return next((g for g in match.groups() if g), match.group(0)).strip("`")
 
 
-def _find_word(line: str, word: str) -> int | None:
-    """Posición de `word` en `line` sin letras, dígitos, `_` ni `$` pegados (sin compilar
-    una regex por nombre: con miles de miembros, compilarlas era la mitad del tiempo)."""
+def _find_word(text: str, word: str, start: int, end: int) -> int | None:
+    """Posición absoluta de `word` en `text[start:end]` sin letras, dígitos, `_` ni `$`
+    pegados. Sin compilar una regex por nombre (con miles de miembros era la mitad del
+    tiempo) ni copiar la línea (8000 miembros en una línea: cuadrático)."""
     if not word:
         return None
-    i = line.find(word)
+    i = text.find(word, start, end)
     while i >= 0:
-        before = line[i - 1] if i else " "
-        after = line[i + len(word)] if i + len(word) < len(line) else " "
+        before = text[i - 1] if i > start else " "
+        j = i + len(word)
+        after = text[j] if j < end else " "
         if not (before.isalnum() or before in "_$") and not (after.isalnum() or after in "_$"):
             return i
-        i = line.find(word, i + 1)
+        i = text.find(word, i + 1, end)
     return None
 
 
@@ -316,8 +318,9 @@ def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, maske
         span = None
         if pairs is not None:
             a = off(m.start_line)
-            hit = _find_word(text[a:off(m.start_line + 1)], m.name.strip("`"))
+            hit = _find_word(text, m.name.strip("`"), a, off(m.start_line + 1))
             if hit is not None:
+                hit -= a
                 o = text.find("{", a + hit, off(m.end_line + 1))
                 if o >= 0 and pairs.get(o, o) < off(m.end_line + 1):
                     end = pairs.get(o, o) + 1
@@ -325,11 +328,12 @@ def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, maske
                         end = off(m.end_line + 1)
                     # desde el principio de la línea si antes del nombre solo hay la
                     # cabecera (`int Function(int) f(`: `Function(` no es una llamada de la clase)
-                    head = re.sub(r"\bFunction\s*(?:<[^>\n]*>)?\s*\([^()\n]*\)|@[\w.:]+(?:\s*\([^()\n]*\))?",
+                    head = "" if hit > 300 else re.sub(r"\bFunction\s*(?:<[^>\n]*>)?\s*\([^()\n]*\)|@[\w.:]+(?:\s*\([^()\n]*\))?",
                                   "", text[a:a + hit])   # y las anotaciones
                     # `val x = reg(object : R { fun m() {…} })`: la cabecera tiene `=`/`(`,
                     # y `reg(` sí es de la clase
-                    span = (a if not re.search(r"[;{}(=]", head) else a + hit, end)
+                    # (una cabecera de más de 300 caracteres no es solo cabecera: línea generada)
+                    span = (a if hit <= 300 and not re.search(r"[;{}(=]", head) else a + hit, end)
         if span is None:   # sin llaves o sin cuerpo: sus líneas enteras
             span = (off(m.start_line), off(m.end_line + 1))
         spans[m.id] = span
@@ -644,8 +648,8 @@ def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = Fal
         eol = masked.find("\n", close)
         semi = masked.find(";", close, eol if eol >= 0 else len(masked))
         stop = semi if semi >= 0 else (eol if eol >= 0 else len(masked))
-        if masked[close + 1:stop].strip():
-            close = stop - 1
+        if 0 < stop - close <= 300 and masked[close + 1:stop].strip():   # (no una línea generada
+            close = stop - 1                                              # con mil defs: cuadrático)
     return close
 
 
@@ -678,7 +682,7 @@ def _indent_block_end(index, lineno: int, head_line: int) -> int:
     if not index or head_line > len(index[0]):
         return lineno
     lines, ind, ends = index
-    t = lines[head_line - 1].rstrip()
+    t = lines[head_line - 1].rstrip()[-12:]   # solo el final: la línea puede ser enorme
     if not re.search(r"(?:[:=]|=>|\bwith)$", t) or t.endswith("::"):
         return lineno
     base = ind[lineno - 1]
@@ -771,7 +775,9 @@ def _body_open(masked: str, pos: int, expr_eq: bool = False, no_semi: bool = Fal
                 while nl >= 0 and (semi < 0 or nl < semi) and nl < n and _decl_continues(masked, nl):
                     nl = masked.find("\n", nl + 1)
                 ends = [x for x in (nl, semi) if x >= 0]
-                end = min(ends) if ends else len(masked)
+                # como mucho 2000 caracteres: en una línea generada con miles de `def f = x()`
+                # cada uno recorría el resto de la línea (cuadrático)
+                end = min(min(ends) if ends else len(masked), i + 2000)
                 # `fun a() = run {` / `= Foo.bar(x) {`: la línea acaba abriendo una lambda
                 # que es el cuerpo; hasta su `}`
                 # `= if (a) { b() }\n else {…}`, `= xs.map { it } + y()`: el primer bloque a

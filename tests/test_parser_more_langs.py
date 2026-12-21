@@ -249,3 +249,15 @@ def test_scala_and_nested_classes_parse_linearly():
     for src, lang in cases:
         extract_generic(src, "a", lang)
     assert time.perf_counter() - t < 12   # antes: 11 s el primero y 13 s el segundo
+
+
+def test_generated_one_line_classes_parse_linearly():
+    import time
+    from leo_code.core.parser_generic import extract_generic
+    cases = [("class A { " + " ".join(f"fun f{i}() {{ call{i}() }}" for i in range(8000)) + " }\n", "kotlin"),
+             ("class A { " + " ".join(f"def f{i}() = {{ call{i}() }}" for i in range(8000)) + " }\n", "scala"),
+             ("object A { " + " ".join(f"def f{i} = call{i}(1)" for i in range(8000)) + " }\n", "scala")]
+    t = time.perf_counter()
+    for src, lang in cases:
+        extract_generic(src, "a", lang)
+    assert time.perf_counter() - t < 15   # antes: 30 s, 99 s y >170 s
