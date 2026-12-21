@@ -260,7 +260,31 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
                 capsules.append(cap)
 
     attach_owner_classes(capsules)
+    _own_class_calls(capsules, mlines or (masked.split("\n") if masked is not None else lines), language)
     return capsules
+
+
+def _own_class_calls(caps: list[Capsule], text_lines: list[str], language: str) -> None:
+    """Llamadas de una clase = las de su cuerpo fuera de sus funciones (inicializadores,
+    bloques estáticos). Antes la clase sumaba las de todos sus métodos y salía en who_calls
+    como llamadora de todo lo que llaman (gson: 1 de cada 4 callers; rack: 58 %), e impact
+    subía por quien la construye. Como Go, donde el struct nunca tuvo cuerpo con métodos."""
+    funcs = sorted(((c.start_line, c.end_line) for c in caps if c.type == "function"))
+    if not funcs:
+        return
+    for k in (c for c in caps if c.type == "class" and c.end_line > c.start_line):
+        inside = [(a, b) for a, b in funcs if k.start_line <= a and b <= k.end_line]
+        if not inside:
+            continue
+        skip = set()
+        for a, b in inside:
+            skip.update(range(a, b + 1))
+        own = "\n".join(text_lines[i - 1] for i in range(k.start_line, min(k.end_line, len(text_lines)) + 1)
+                        if i not in skip)
+        if language in _KW_LANGS:
+            from leo_code.core.parser_keyword import strip_headers
+            own = strip_headers(own, language)
+        k.calls = _find_calls_in_block(own, language)
 
 
 _OWNER_TYPES = {"class"}

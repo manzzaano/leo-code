@@ -112,8 +112,10 @@ def test_java_enums_records_and_text_blocks():
 
 def test_annotations_and_enum_constructors_are_not_calls():
     java = 'class A {\n    @SuppressWarnings("x")\n    public void ff() { gg(); }\n    void gg() {}\n}\n'
-    f = _by(extract_generic(java, "A.java", "java"))["A"][0]
-    assert "SuppressWarnings" not in f.calls and "gg" in f.calls
+    by = _by(extract_generic(java, "A.java", "java"))
+    assert by["ff"][0].calls == ["gg"]
+    # la clase no suma las llamadas de sus métodos (who_calls la listaba como llamadora)
+    assert "SuppressWarnings" not in by["A"][0].calls and "gg" not in by["A"][0].calls
     rs = "fn ff() -> Option<u8> { let x = Ok(1); gg(); Some(2) }\nfn gg() {}\n"
     assert _by(extract_generic(rs, "a.rs", "rust"))["ff"][0].calls == ["gg"]
 

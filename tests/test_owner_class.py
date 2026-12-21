@@ -67,3 +67,11 @@ def test_java_generics_annotations_and_multiline_params(tmp_path):
     for name in ("nested", "gen", "toString", "create"):
         assert caps[("function", name)] == "A", name
     assert ("function", "call") not in caps
+
+
+def test_class_calls_exclude_its_methods(tmp_path):
+    from leo_code.core.parser_generic import extract_generic
+    for src, lang in [("class A {\n  int x = init();\n  void m() {\n    peek();\n  }\n}\n", "java"),
+                      ("class A\n  X = init()\n  def m\n    peek()\n  end\nend\n", "ruby")]:
+        by = {c.name: c for c in extract_generic(src, "a", lang)}
+        assert by["A"].calls == ["init"] and by["m"].calls == ["peek"], lang
