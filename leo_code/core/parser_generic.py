@@ -5,6 +5,7 @@ Para lenguajes sin patterns específicos, usa heurística de indentación.
 """
 
 import re
+from bisect import bisect_right
 from pathlib import Path
 
 from leo_code.core.parser import Capsule, _make_id
@@ -26,17 +27,20 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "import": r"import\s+(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+['\"](.+?)['\"]",
     },
     "go": {
-        "function": r"func\s+(?:\(\w+\s+\*?\w+\)\s+)?(\w+)\s*\((.*?)\)",
-        "method": r"func\s+\((\w+)\s+\*?(\w+)\)\s+(\w+)\s*\((.*?)\)",
-        "struct": r"type\s+(\w+)\s+struct\s*\{",
-        "interface": r"type\s+(\w+)\s+interface\s*\{",
+        # genéricos (`func Map[T any]`, `(s *Stack[T])`) y receptor: el tipo del receptor
+        # va como clase del método (`Server.Run` y la función `Run` no son el mismo)
+        "function": r"func\s+(?:\(\s*(?:\w+\s+)?\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(\w+)\s*(?:\[[^\]]*\])?\s*\((.*?)\)",
+        "struct": r"type\s+(\w+)(?:\[[^\]]*\])?\s+struct\s*\{",
+        "interface": r"type\s+(\w+)(?:\[[^\]]*\])?\s+interface\s*\{",
         "import_block": r'import\s+(?:\w+\s+)?["]([^"]+)["]',
     },
     "rust": {
         "function": r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?fn\s+(\w+)\s*[<(](.*?)[)>]",
         "struct": r"(?:pub\s+)?struct\s+(\w+)(?:<[^>]+>)?",
         "enum": r"(?:pub\s+)?enum\s+(\w+)",
-        "impl": r"impl\s+(?:<[^>]+>\s*)?(\w+)",
+        # `impl fmt::Display for Foo` es de Foo (antes se llamaba `fmt`)
+        "impl": r"impl\s*(?:<[^{]*?>)?\s+(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?(?:&\s*(?:mut\s+)?|dyn\s+)?(?:[\w]+::)*(\w+)",
+        "mod": r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*\{",
         "trait": r"(?:pub\s+)?trait\s+(\w+)",
         "use": r"use\s+(.+?);",
     },
@@ -44,6 +48,8 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "method": r"(?:public|private|protected)\s+(?:static\s+)?(?:final\s+)?(?:\w+(?:<[^>]+>)?\s+)?(\w+)\s*\((.*?)\)",
         "class": r"(?:public\s+)?(?:abstract\s+)?class\s+(\w+)",
         "interface": r"(?:public\s+)?interface\s+(\w+)",
+        "enum": r"(?:public\s+)?enum\s+(\w+)",
+        "record": r"(?:public\s+)?record\s+(\w+)\s*\(",
         "import": r"import\s+(.+?);",
     },
     "ruby": {
@@ -157,11 +163,19 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
     capsules = []
     seen_lines: set[int] = set()
     lines = content.split("\n")
+    # Lenguajes de llaves: los símbolos, el fin del cuerpo y las llamadas se buscan con
+    # strings y comentarios tapados (mismas posiciones). Antes un `"func Bogus() {"` era una
+    # función y una `{` en un string descuadraba el cuerpo.
+    masked = _mask(content, language) if language in _BRACE_LANGS else None
+    pairs = _brace_pairs(masked) if masked is not None else None
+    # línea de un offset por bisección: contar "\n" desde el principio en cada símbolo era
+    # cuadrático en archivos con miles de funciones
+    newlines = [m.start() for m in re.finditer("\n", content)]
 
     for ptype, pattern in patterns.items():
-        for match in re.finditer(pattern, content, re.MULTILINE):
-            before = content[:match.start()]
-            lineno = before.count("\n") + 1
+        src = content if (masked is None or ptype in _IMPORT_TYPES) else masked
+        for match in re.finditer(pattern, src, re.MULTILINE):
+            lineno = bisect_right(newlines, match.start() - 1) + 1
 
             if lineno in seen_lines and ptype not in ("import", "require", "include", "using"):
                 continue
@@ -170,21 +184,61 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
                 continue
 
             seen_lines.add(lineno)
-            cap = _build_capsule(match, ptype, language, file_path, module_name, content, lineno, lines)
+            cap = _build_capsule(match, ptype, language, file_path, module_name, content, lineno, lines,
+                                 masked, pairs, newlines)
             if cap:
                 capsules.append(cap)
 
     return capsules
 
 
+_IMPORT_TYPES = {"import", "require", "include", "using", "use", "import_block"}
+_BRACE_LANGS = {"javascript", "typescript", "go", "rust", "java", "c", "cpp", "csharp",
+                "php", "swift", "kotlin", "scala", "dart", "objectivec"}
+# `fn new` / `fn default` son nombres válidos en Rust, Go, Swift o Kotlin (con su palabra
+# clave delante); en el resto, `new Foo(` o `case x(` los cazaba el patrón suelto
+_KEYWORD_DEF = {"rust", "go", "swift", "kotlin", "scala", "php", "elixir", "julia", "lua"}
+
+
+def _mask(content: str, language: str) -> str:
+    """`content` con strings, comentarios y literales de carácter en espacios (los saltos de
+    línea se quedan): las posiciones y las líneas no cambian."""
+    # `|\Z`: un `/*` sin cerrar llega al final de una vez (sin, cada `/*` recorría el resto)
+    parts = [r"/\*[\s\S]*?(?:\*/|\Z)"]
+    if language in ("java", "kotlin", "scala", "swift", "dart"):
+        parts.append(r'"""[\s\S]*?(?:"""|\Z)')
+    if language == "rust":
+        parts.append(r'\br(#*)"[\s\S]*?"\1')
+    parts.append(r'"(?:\\.|[^"\\\n])*"')
+    if language in ("go", "javascript", "typescript", "dart"):
+        parts.append(r"`[^`]*`")
+    if language in ("php", "dart", "javascript", "typescript"):
+        parts.append(r"'(?:\\.|[^'\\\n])*'")   # strings con comilla simple
+    else:
+        # carácter: 'a', '\n', '{' (no los lifetimes de Rust `'a`)
+        parts.append(r"'(?:\\.|[^'\\\n])'")
+    # el `//` va después de los strings: `"http://x"` es un string, no un comentario
+    parts.append(r"//[^\n]*")
+    rx = re.compile("|".join(f"(?:{p})" for p in parts))
+    return rx.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), content)
+
+
 def _build_capsule(match: re.Match, ptype: str, language: str,
                    file_path: str, module_name: str, content: str,
-                   lineno: int, lines: list[str]) -> Capsule | None:
+                   lineno: int, lines: list[str], masked: str | None = None,
+                   pairs: dict[int, int] | None = None,
+                   newlines: list[int] | None = None) -> Capsule | None:
     groups = match.groups()
+    owner = None
+    if language == "go" and ptype == "function":
+        owner, groups = groups[0], groups[1:]
     name = groups[0] if groups else ""
     if not name:
         return None
-    if name in ("if", "for", "while", "switch", "return", "new", "throw", "else", "case", "default"):
+    reserved = {"if", "for", "while", "switch", "return", "throw", "else", "catch"}
+    if language not in _KEYWORD_DEF:
+        reserved |= {"new", "case", "default"}
+    if name in reserved:
         return None
 
     params = groups[1] if len(groups) > 1 else ""
@@ -193,6 +247,7 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
         "function": "function", "arrow": "function", "method": "function", "def": "function",
         "class": "class", "struct": "class", "interface": "class",
         "enum": "class", "impl": "class", "trait": "class", "module": "class", "type": "class",
+        "mod": "class", "record": "class",
         "import": "module", "require": "module", "use": "module",
         "import_block": "module", "include": "module", "using": "module",
     }
@@ -200,12 +255,30 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
 
     sig = _build_signature(language, ptype, name, params)
 
-    end_lineno = _find_block_end(lines, lineno, language)
-    block_content = "\n".join(lines[lineno - 1:end_lineno])
+    if masked is not None and ptype not in _IMPORT_TYPES:
+        # `type X struct {`: el patrón ya se comió la `{` que abre el cuerpo
+        text = match.group(0)
+        begin = match.start() + text.rfind("{") if text.rstrip().endswith("{") else match.end()
+        expr_eq = language in _EXPR_EQ
+        end_pos = _brace_end(masked, begin, pairs or {}, expr_eq)
+        end_lineno = (bisect_right(newlines or [], end_pos - 1) + 1) if end_pos is not None else lineno
+        # llamadas tras la cabecera (antes la propia definición contaba como llamada a sí
+        # misma); un cuerpo sin cerrar llega al final: se mira como mucho 100 KB
+        if end_pos is None:   # sin llaves: las llamadas de la expresión hasta su `;`
+            stop = -_body_open(masked, begin, expr_eq) - 1
+        else:
+            stop = end_pos
+        stop = min(max(stop, match.end()), match.end() + 100_000)
+        calls = _find_calls_in_block(masked[match.end():stop], language)
+    else:
+        end_lineno = _find_block_end(lines, lineno, language)
+        calls = None
+    # el contenido se corta a 3000 caracteres: no hace falta unir más líneas que esas
+    block_content = "\n".join(lines[lineno - 1:min(end_lineno, lineno + 3000)])
+    if calls is None:
+        calls = _find_calls_in_block(block_content, language)
     if len(block_content) > 3000:
         block_content = block_content[:3000] + "\n# ... [truncated]"
-
-    calls = _find_calls_in_block(block_content, language)
 
     return Capsule(
         id=_make_id(file_path, lineno, sig),
@@ -217,8 +290,63 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
         properties={
             "lineas": end_lineno - lineno + 1,
             "module": module_name,
+            **({"class": owner} if owner else {}),
         },
     )
+
+
+def _brace_pairs(masked: str) -> dict[int, int]:
+    """`{` -> su `}`, en una pasada por archivo (una llave sin cerrar no hace que cada
+    símbolo recorra el resto del archivo)."""
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    for m in re.finditer(r"[{}]", masked):
+        if m.group() == "{":
+            stack.append(m.start())
+        elif stack:
+            pairs[stack.pop()] = m.start()
+    for i in stack:   # sin cerrar: el cuerpo acaba en su propia línea, no en el final del archivo
+        pairs[i] = i
+    return pairs
+
+
+def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = False) -> int | None:
+    """Posición de la `}` que cierra el primer `{` desde `pos` (en el texto ya tapado). Un
+    `;` antes de ningún `{` es una declaración sin cuerpo (`double area();`): None."""
+    i = _body_open(masked, pos, expr_eq)
+    return None if i < 0 else pairs.get(i, i)
+
+
+# `fun f() = x` / `int F() => x;`: el `=` abre un cuerpo de expresión. En Rust, Go, Java o C
+# un `=` antes del `{` es otra cosa (`where T: Iterator<Item = u8> {`)
+_EXPR_EQ = {"kotlin", "scala", "csharp", "dart", "php", "javascript", "typescript"}
+
+
+def _body_open(masked: str, pos: int, expr_eq: bool = False) -> int:
+    """Posición del `{` que abre el cuerpo tras la cabecera, o -(fin de la declaración)-1 si
+    no tiene cuerpo de llaves. Salta `(...)`, `[...]` (`fn f(x: [T; 3])`); un `;`, un `=`
+    (`fun f() = x`, `=> x;`) o un `}` (método de un protocol) antes del `{` = sin cuerpo."""
+    depth = 0
+    n = min(len(masked), pos + 4000)
+    i = pos
+    while i < n:
+        ch = masked[i]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch == "{":
+                return i
+            if ch in ";}":
+                return -i - 1
+            if expr_eq and ch == "=" and masked[i + 1:i + 2] != "=":
+                nl = masked.find("\n", i)
+                semi = masked.find(";", i)
+                ends = [x for x in (nl, semi) if x >= 0]
+                return -(min(ends) if ends else len(masked)) - 1
+        i += 1
+    return -pos - 1
 
 
 def _is_comment(lines: list[str], lineno: int, language: str) -> bool:
@@ -325,7 +453,7 @@ def _find_calls_in_block(content: str, language: str) -> list[str]:
         "javascript": r"(\w+)\s*\(",
         "typescript": r"(\w+)\s*\(",
         "go": r"(\w+)\s*\(",
-        "rust": r"(\w+)!\s*\(",
+        "rust": r"(\w+)\s*\(",   # `println!(` no casa (el `!`): las macros no son llamadas
         "java": r"(\w+)\s*\(",
         "ruby": r"\.(\w+)(?:\s+|\()",
         "c": r"(\w+)\s*\(",
@@ -350,12 +478,19 @@ def _find_calls_in_block(content: str, language: str) -> list[str]:
     stopwords = {"if", "for", "while", "switch", "return", "new", "throw", "catch",
                  "else", "case", "default", "import", "require", "print", "fmt", "log",
                  "super", "this", "self", "sizeof", "typeof", "void", "println"}
-    calls = set()
+    stopwords |= {"fn", "func", "match", "catch", "synchronized", "elif", "foreach", "using", "pub"}
+    if language == "rust":   # constructores de enum, no funciones
+        stopwords |= {"Some", "Ok", "Err", "Box"}
+    # en orden de aparición y con tope alto: con `sorted(...)[:10]` una función con 300
+    # llamadas solo guardaba las 10 primeras del alfabeto
+    calls: dict = {}
     for m in re.finditer(pattern, content):
         name = m.group(1)
-        if name not in stopwords and len(name) >= 2:
-            calls.add(name)
-    return sorted(calls)[:10]
+        if m.start(1) > 0 and content[m.start(1) - 1] == "@":   # anotación `@Foo(`, no llamada
+            continue
+        if name and name not in stopwords and len(name) >= 2:
+            calls[name] = None
+    return list(calls)[:1000]
 
 
 def _extract_heuristic(content: str, file_path: str, language: str) -> list[Capsule]:
