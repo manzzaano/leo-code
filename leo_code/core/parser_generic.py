@@ -75,7 +75,9 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
     "ruby": {
         # `def self.x` / `def Foo.x`, `x?`, `x!`, `x=`: antes el grupo 1 era `self.` (o None)
         # y casi todos los métodos se perdían (sinatra: 82 de 896)
-        "def": r"^[ \t]*def\s+(?:\w+\.)?(\w+[?!=]?)(?![.\w])(?:\s*\((.*?)\))?",
+        # `private def x` / `memoize def x` / `def @h.x` también (rack perdía sus llamadas)
+        "def": (r"^[ \t]*(?:(?:private|protected|public|private_class_method|module_function|memoize|"
+                r"memo_wise|override|sig|abstract)[ \t]+)?def\s+(?:@?\w+\.)?(\w+[?!=]?)(?![.\w])(?:\s*\((.*?)\))?"),
         # operadores: def ==(o), def [](k), def <=>(o), def -@
         "op_def": (r"^[ \t]*def\s+(?:\w+\.)?(===?|!=|<=>|=~|!~|\[\]=?|[-+!~]@|<<|>>|<=|>=|\*\*"
                    r"|[-+*/%<>!~^&|])\s*(?:\((.*?)\))?"),
@@ -182,8 +184,11 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
     },
     "julia": {
         # la lista de parámetros puede seguir en otra línea (`function f(a,\n b)`)
-        "function": r"^[ \t]*function\s+([\w.]+!?)\s*(?:\{[^}\n]*\})?\s*\(([^)\n]*)",
-        "short": r"^[ \t]*(\w+!?)\s*\(([^()\n]*)\)\s*=(?![=>])",   # f(x) = x + 1
+        # con macros delante (`@inline function f(`), nombre calificado (`CSV.f(x) = …`),
+        # `where {T}` y tipo de retorno (`f(x)::Int = …`): CSV.jl perdía ~250 defs
+        "function": r"^[ \t]*(?:@\w+\s+)*function\s+([\w.]+!?)\s*(?:\{[^}\n]*\})?\s*\(([^)\n]*)",
+        "short": (r"^[ \t]*(?:@\w+\s+)*([\w.]*\w!?)\s*(?:\{[^}\n]*\})?\s*\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)"
+                  r"(?:\s*::\s*[\w.{}]+)?(?:\s*where\s*(?:\{[^}\n]*\}|[\w<:.]+))?\s*=(?![=>])"),   # f(x) = x + 1
         "macro": r"^[ \t]*macro\s+(\w+)\s*\((.*?)\)",
         "struct": r"^[ \t]*(?:mutable\s+)?struct\s+(\w+)",
         "module": r"^[ \t]*(?:bare)?module\s+(\w+)",
@@ -270,7 +275,46 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
 
     attach_owner_classes(capsules)
     _own_class_calls(capsules, lines, language, masked, pairs, newlines)
+    if language not in ("ruby", "elixir"):   # ahí `def run` no lleva paréntesis: no se distingue
+        _drop_nested_headers(capsules, masked if masked is not None else content, newlines)
     return capsules
+
+
+def _drop_nested_headers(caps: list[Capsule], text: str, newlines: list[int]) -> None:
+    """La cabecera de un método anidado (clase anónima, función local) no es una llamada
+    del que lo contiene: `void f() { new Runnable() { public void run() {…} }; }` daba a f
+    una llamada a `run` (gson ~170, okhttp ~560). Se quita si el nombre no aparece seguido
+    de `(`, `[` o `<` más veces que defs con ese nombre hay dentro. Las llamadas del anidado
+    se quedan también en el de fuera: impact las necesita."""
+    defs = sorted((c.start_line, c.end_line, c.name) for c in caps if c.type == "function")
+    if len(defs) < 2:
+        return
+    def_starts = [d[0] for d in defs]
+    starts = [0] + [n + 1 for n in newlines]
+    off = lambda ln: starts[ln - 1] if ln - 1 < len(starts) else len(text)
+    use = re.compile(r"(?<![\w$])(\w+)\s*[(\[<]")
+    for f in caps:
+        if f.type != "function" or not f.calls or f.end_line == f.start_line:
+            continue   # de una línea: lo de esa línea no se sabe si está dentro
+        # anidadas: empiezan en una línea posterior (las de la misma línea, no: miles de
+        # miembros en una línea generada eran cuadráticos)
+        lo, hi = bisect_right(def_starts, f.start_line), bisect_right(def_starts, f.end_line)
+        if lo == hi:
+            continue
+        own = set(f.calls)
+        inner: dict[str, int] = {}
+        for _a, b, name in defs[lo:hi]:
+            if b <= f.end_line and name in own:
+                inner[name] = inner.get(name, 0) + 1
+        if not inner:
+            continue
+        seen: dict[str, int] = {}
+        for m in use.finditer(text, off(f.start_line), off(f.end_line + 1)):
+            if m.group(1) in inner:
+                seen[m.group(1)] = seen.get(m.group(1), 0) + 1
+        drop = {name for name, n in inner.items() if seen.get(name, 0) <= n}
+        if drop:
+            f.calls = [c for c in f.calls if c not in drop]
 
 
 def _match_name(match: re.Match) -> str:
@@ -584,6 +628,11 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
             stop = end_pos
         stop = min(max(stop, match.end()), match.end() + 100_000)
         calls = _find_calls_in_block(masked[match.end():stop], language)
+    elif ptype in _IMPORT_TYPES:
+        # un import no llama a nada ni llega al final del archivo: antes heredaba todas las
+        # llamadas del archivo y salía en who_calls (gson: 58 % de las citas eran imports)
+        end_lineno = lineno
+        calls = []
     else:
         end_lineno = _find_block_end(lines, lineno, language)
         calls = None
@@ -902,44 +951,68 @@ def _find_block_end_sql(lines: list[str], start: int, total: int) -> int:
 
 def _find_calls_in_block(content: str, language: str) -> list[str]:
     call_patterns = {
-        "javascript": r"(\w+)\s*\(",
-        "typescript": r"(\w+)\s*\(",
-        "go": r"(\w+)\s*\(",
-        "rust": r"(\w+)\s*\(",   # `println!(` no casa (el `!`): las macros no son llamadas
-        "java": r"(\w+)\s*\(",
+        "javascript": r"(?<!\w)(\w+)\s*\(",
+        "typescript": r"(?<!\w)(\w+)\s*\(",
+        "go": r"(?<!\w)(\w+)\s*\(",
+        "rust": r"(?<!\w)(\w+)\s*\(",   # `println!(` no casa (el `!`): las macros no son llamadas
+        "java": r"(?<!\w)(\w+)\s*\(|::(\w+)",   # `Foo::bar` también usa bar
         # `x.metodo`, `metodo(` y `metodo arg` al empezar la sentencia (Ruby llama sin paréntesis)
         "ruby": r"(?m)\.(\w+[?!]?)|(\w+[?!]?)\(|^[ \t]*(\w+[?!]?)(?:[ \t]+(?=[\w\x22':@\[])(?!(?:if|unless|while|until|and|or|rescue|then|do)\b)|[ \t]*$)",
-        "c": r"(\w+)\s*\(",
-        "cpp": r"(\w+)\s*\(",
-        "csharp": r"(\w+)\s*\(",
-        "php": r"(\w+)\s*\(",
-        "swift": r"(\w+)\s*\(",
-        "kotlin": r"(\w+)\s*\(",
-        "scala": r"(\w+)\s*\(",
-        "dart": r"(\w+)\s*\(",
-        "lua": r"(\w+)\s*\(",
-        "r": r"(\w+)\s*\(",
-        "elixir": r"(\w+[?!]?)\s*\(",   # `valid?(`, `push!(`
+        "c": r"(?<!\w)(\w+)\s*\(",
+        "cpp": r"(?<!\w)(\w+)\s*\(",
+        "csharp": r"(?<!\w)(\w+)\s*\(",
+        "php": r"(?<!\w)(\w+)\s*\(",
+        # lambda final sin paréntesis: `lock.withLock { … }`, `test { … }` (okhttp: withLock
+        # salía sin llamadores). Solo nombres en minúscula (`: Tipo {` no es llamada); en
+        # Swift, solo como sentencia (`q.async {`, `.response {`): `if x == nil {` no lleva paréntesis
+        # (la sentencia, en un lookahead: sin consumir `a.request(x).validate {` se ve request)
+        "swift": (r"(?<!\w)(\w+)\s*\(|\n(?=[ \t]*(?!(?:if|guard|switch|for|while|case|else|return|let|var|repeat|"
+                  r"defer|do|catch|try|await|throw)\b)\.?(?:[\w?!]+(?:\([^()\n]*\))?\.)*([a-z]\w*)[ \t]*\{)"
+                  # `let x = m.withLock {` (no `if let x = y {`: ahí y no es una llamada)
+                  r"|\n(?=[ \t]*(?:let|var)[ \t]+\w+(?:[ \t]*:[^=\n]*)?[ \t]*=[ \t]*\$?"
+                  r"(?:[\w?!]+(?:\([^()\n]*\))?\.)*([a-z]\w*)[ \t]*\{)"),
+        # (`class X : S by delegate {`, `extends B with mixin {` no son llamadas)
+        "kotlin": r"(?<!\w)(\w+)\s*\(|::(\w+)|(?<!\bby (?!lazy\b))(?<!\bwith )\b([a-z]\w*)[ \t]*\{",
+        "scala": r"(?<!\w)(\w+)\s*\(|(?<!\bwith )(?<!\bnew )\b([a-z]\w*)[ \t]*\{",
+        "dart": r"(?<!\w)(\w+)\s*\(",
+        "lua": r"(?<!\w)(\w+)\s*\(",
+        "r": r"(?<!\w)(\w+)\s*\(",
+        "elixir": r"(?<!\w)(\w+[?!]?)\s*\(",   # `valid?(`, `push!(`
         "haskell": r"(\w+)\s",
-        "perl": r"(\w+)\s*\(",
-        "julia": r"(\w+!?)\s*\(",
+        "perl": r"(?<!\w)(\w+)\s*\(",
+        "julia": r"(?<!\w)(\w+!?)\s*\(",
         "objectivec": r"\[\w+\s+(\w+)",
         # la orden de cada sentencia (antes cualquier palabra seguida de espacio)
         "shell": r"(?m)(?:^|[;&|({`]|\$\()[ \t]*([A-Za-z_][\w-]*)",
         "sql": r"\bEXEC(?:UTE)?\s+(\w+)|\bCALL\s+(\w+)",
     }
-    pattern = call_patterns.get(language, r"(\w+)\s*\(")
+    pattern = call_patterns.get(language, r"(?<!\w)(\w+)\s*\(")
     stopwords = {"if", "for", "while", "switch", "return", "new", "throw", "catch",
                  "else", "case", "default", "import", "require", "print", "fmt", "log",
                  "super", "this", "self", "sizeof", "typeof", "void", "println"}
     stopwords |= {"fn", "func", "match", "catch", "synchronized", "elif", "foreach", "using", "pub"}
+    brace_kw: set = set()
+    if language in ("kotlin", "scala", "swift"):
+        # palabras clave antes de `{`; solo cuentan para `x {`: `set(…)`, `init(…)` sí son llamadas
+        brace_kw = {"try", "finally", "init", "object", "get", "set", "do", "constructor",
+                      "companion", "when", "where", "yield", "defer", "repeat", "deinit",
+                      "willSet", "didSet", "class", "interface", "enum", "struct", "extension",
+                      "protocol", "trait", "package", "then", "in", "var", "val", "with"}
+        if language == "swift":   # en Kotlin `x.let {` y `by lazy {` sí son llamadas
+            brace_kw |= {"let", "lazy", "true", "false", "nil"}
+        stopwords.add("class")    # `Foo::class`
+    if language == "java":
+        stopwords.add("class")
     if language == "rust":   # constructores de enum, no funciones
         stopwords |= {"Some", "Ok", "Err", "Box"}
     if language == "ruby":
         stopwords |= {"def", "end", "do", "then", "elsif", "unless", "until", "when", "in", "begin",
                       "rescue", "ensure", "yield", "not", "and", "or", "class", "module", "puts",
                       "next", "break", "retry", "redo", "private", "protected", "public", "true",
-                      "false", "nil", "self", "super", "__method__"}
+                      "false", "nil", "self", "super", "__method__",
+                      # modificadores delante de `def` (`private_class_method def self.mk`)
+                      "private_class_method", "module_function", "memoize", "memo_wise",
+                      "override", "sig", "abstract"}
     if language == "shell":
         stopwords |= {"then", "fi", "do", "done", "esac", "in", "function", "local", "export",
                       "declare", "readonly", "echo", "printf", "set", "shift", "true", "false",
@@ -955,6 +1028,8 @@ def _find_calls_in_block(content: str, language: str) -> list[str]:
             continue
         name = m.group(gi)
         if m.start(gi) > 0 and content[m.start(gi) - 1] == "@":   # anotación `@Foo(`, no llamada
+            continue
+        if brace_kw and name in brace_kw and content[m.end(gi):m.end(gi) + 20].lstrip(" \t")[:1] == "{":
             continue
         if name and name not in stopwords and len(name) >= 2:
             calls[name] = None

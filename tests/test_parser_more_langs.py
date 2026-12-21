@@ -115,7 +115,7 @@ def test_expression_bodies_that_open_a_block():
                "scala")
     assert (sc["a"], sc["b"], sc["c"], sc["A"][2]) == ((2, 4, ["one"]), (5, 5, ["two"]), (6, 7, ["three"]), [])
     kt = spans("class A {\n  fun a() = run {\n    one()\n  }\n  fun b() = two()\n}\n", "kotlin")
-    assert (kt["a"], kt["b"]) == ((2, 4, ["one"]), (5, 5, ["two"]))
+    assert (kt["a"], kt["b"]) == ((2, 4, ["one", "run"]), (5, 5, ["two"]))
 
 
 def test_masking_is_linear_on_unclosed_nested_comments():
@@ -164,7 +164,7 @@ def test_expression_bodies_one_line_blocks_and_tails():
     k = spans("fun f() = if (a) { bone() }\n else { cone() }\nfun z() { yone() }\n", "kotlin")
     assert k["f"] == (1, 2, ["bone", "cone"]) and k["z"] == (3, 3, ["yone"])
     k = spans("fun b() = listOf(1).map { it } + other()\nfun z() { yone() }\n", "kotlin")
-    assert k["b"] == (1, 1, ["listOf", "other"])
+    assert k["b"] == (1, 1, ["listOf", "map", "other"])
     s = spans("object O {\n  def f = try { aone() }\n  finally { bone() }\n  def z = zone()\n}\n", "scala")
     assert s["f"] == (2, 3, ["aone", "bone"]) and s["O"][2] == []
 
@@ -261,3 +261,60 @@ def test_generated_one_line_classes_parse_linearly():
     for src, lang in cases:
         extract_generic(src, "a", lang)
     assert time.perf_counter() - t < 15   # antes: 30 s, 99 s y >170 s
+
+
+def test_julia_macro_qualified_where_defs_and_ruby_modifier_defs():
+    from leo_code.core.parser_generic import extract_generic
+    jl = ("module M\n@inline function fast(x)\n    work(x)\nend\nCSV.resolvesource(p::T) = getsrc(p)\n"
+          "f(::Type{T}) where {T} = build(T)\n@noinline g2(x) = h2(x)\nk(x)::Int = kk(x)\nif a(x) == b\n  y(1)\nend\nend\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(jl, "a.jl", "julia") if c.type == "function"}
+    assert by == {"fast": ["work"], "resolvesource": ["getsrc"], "f": ["build"], "g2": ["h2"], "k": ["kk"]}
+    rb = ("class A\n  private\n  def a1\n    x1()\n  end\n  private def foo(x)\n    bar(x)\n  end\n"
+          "  def @h.zz\n    yy()\n  end\nend\n")
+    by = {c.name: (c.start_line, sorted(c.calls)) for c in extract_generic(rb, "a.rb", "ruby") if c.type == "function"}
+    assert by == {"a1": (3, ["x1"]), "foo": (6, ["bar"]), "zz": (9, ["yy"])}
+
+
+def test_trailing_lambda_and_method_reference_calls():
+    from leo_code.core.parser_generic import extract_generic
+    kt = ("class A : B() {\n  fun f(): String {\n    lock.withLock { go() }\n    testIt {\n      xx()\n    }\n"
+          "    list.forEach(::onEvent)\n    if (a) { bb() } else { cc() }\n    try { dd() } finally { ee() }\n"
+          "    map.set(1, 2)\n    return \"\"\n  }\n}\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(kt, "a.kt", "kotlin")}
+    assert by["f"] == ["bb", "cc", "dd", "ee", "forEach", "go", "onEvent", "set", "testIt", "withLock", "xx"]
+    sw = ("func f() -> Int {\n  if isEmpty { aa() }\n  if x == nil { nn() }\n  items.map { $0 }\n"
+          "  session.request(url).validate {\n  }\n  switch value { default: bb() }\n  self.init(1)\n  return 1\n}\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(sw, "a.swift", "swift")}
+    assert by["f"] == ["aa", "bb", "init", "map", "nn", "request", "validate"]
+    jv = "class A {\n  void m() {\n    list.forEach(this::onEvent);\n    Foo::new;\n  }\n}\n"
+    by = {c.name: sorted(c.calls) for c in extract_generic(jv, "A.java", "java")}
+    assert by["m"] == ["forEach", "onEvent"]
+
+
+def test_brace_call_false_positives_and_long_identifiers():
+    import time
+    from leo_code.core.parser_generic import extract_generic
+    kt = ("class X : Sink by delegate {\n  fun f() {\n    val s = Foo::class.java\n    x?.let { go() }\n"
+          "    val a by lazy { mk() }\n  }\n}\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(kt, "a.kt", "kotlin")}
+    assert by == {"f": ["go", "lazy", "let", "mk"], "X": []}
+    sw = ("func f() {\n  if let value = newValue { aa() }\n  var loading = false { didSet { bb() } }\n"
+          "  session\n    .response { r in }\n}\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(sw, "a.swift", "swift")}
+    assert by["f"] == ["aa", "bb", "response"]
+    t = time.perf_counter()
+    for lang in ("kotlin", "swift", "java", "go"):
+        extract_generic("fun f() {\n  " + "a" * 100000 + "\n}\n", "a", lang)
+    assert time.perf_counter() - t < 2   # `(\w+)\s*\(` volvía a empezar en cada letra: 60 s
+
+
+def test_elixir_unclosed_sigils_are_linear():
+    import time
+    from leo_code.core.parser_generic import extract_generic
+    src = "defmodule M do\n" + "  x = ~s(a\n" * 20000 + "end\n"
+    t = time.perf_counter()
+    extract_generic(src, "a.ex", "elixir")
+    assert time.perf_counter() - t < 3   # antes: 50 s (cada `~s(` recorría el resto)
+    ok = "defmodule M do\n  def ff do\n    x = ~s(a do end)\n    gg(x)\n  end\nend\n"
+    by = {c.name: (c.start_line, c.end_line, c.calls) for c in extract_generic(ok, "a.ex", "elixir")}
+    assert by["ff"] == (2, 5, ["gg"])

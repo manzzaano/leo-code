@@ -103,3 +103,21 @@ def test_two_defs_on_one_line_and_fake_defs():
     rs = names("fn e(p: impl AsRef<str>) -> u8 { 1 }\nfn search_impl<M>(m: M) {}\nimpl Foo {\n    fn g(&self) {}\n}\n",
                "rust")
     assert [n for t, n in rs if t == "class"] == ["Foo"]
+
+
+def test_imports_and_nested_headers_are_not_calls():
+    from leo_code.core.parser_generic import extract_generic
+    caps = extract_generic("package p;\nimport a.b.C;\nclass A {\n  void m() { foo(); }\n}\n", "A.java", "java")
+    imp = next(c for c in caps if c.type == "module")
+    assert (imp.start_line, imp.end_line, imp.calls) == (2, 2, [])
+    rb = extract_generic('require "json"\nclass Foo\n  def xx\n    alias_method :a, :b\n  end\nend\n', "a.rb", "ruby")
+    imp = next(c for c in rb if c.type == "module")
+    assert (imp.end_line, imp.calls) == (1, [])
+    src = ("class A {\n  void newFactory() {\n    Object o = new Factory() {\n      public void create(int x) {\n"
+           "        build();\n      }\n    };\n  }\n  void other() {\n"
+           "    Runnable r = new Runnable() { public void run() { go(); } };\n    run();\n  }\n}\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(src, "A.java", "java")}
+    assert by["newFactory"] == ["Factory", "build"] and "run" in by["other"]
+    sc = "object P {\n  def outer = new M {\n    def flatMap[A](fa: F[A]): F[A] = fm.flatMap(fa)\n  }\n}\n"
+    by = {c.name: sorted(c.calls) for c in extract_generic(sc, "a.scala", "scala")}
+    assert "flatMap" in by["flatMap"]
