@@ -66,10 +66,12 @@ class Proof:
         rest = self.cites[self.shown:] if self.shown else []
         if not rest:
             return []
-        files = Counter(c.file for c in rest)
-        top = ", ".join(f"{f} ({n})" for f, n in files.most_common(8))
+        # Por (repo, archivo): con boundary entre repos la misma ruta relativa no se suma
+        files = Counter((c.repo, c.file) for c in rest)
+        top = ", ".join(f"{f}{f' [{r}]' if r else ''} ({n})" for (r, f), n in files.most_common(8))
         return [f"  … +{len(rest)} more in {len(files)} file(s): {top}"
-                + (", …" if len(files) > 8 else "")]
+                + (", …" if len(files) > 8 else "")
+                + ". Narrow with symbol=\"Class.method\" or path/file.py:name"]
 
     @property
     def found(self) -> bool:
@@ -1182,6 +1184,11 @@ class GraphQuery:
             notes.append(f"{n_aux} of them in tests/benchmarks")
         if self.type_note(name):
             notes.append(TYPE_NOTE)
+        # Producto antes que tests/benchmarks (orden estable: BFS dentro de cada grupo). En
+        # django `impact QuerySet.filter` tenía 159 tests de 200 y tapaban las 25 visibles.
+        aux = {c.id for c in order if _is_aux_path(c)}
+        keyed = sorted(zip(order, cites), key=lambda p: p[0].id in aux)
+        cites = [c for _, c in keyed]
         return Proof("impact", name, cites, note=" · ".join(notes), shown=IMPACT_SHOWN)
 
     def _constructed_by(self, d) -> list:

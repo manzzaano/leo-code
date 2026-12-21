@@ -62,7 +62,7 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
         # Funciones cortas sin docstring: el parser guarda el código como docstring (para
         # buscar); mostrarlo es repetir el cuerpo o 120 chars de código como si fueran doc.
         doc = str(props_source.get("docstring") or "").lstrip()
-        if doc.startswith(("def ", "async def ", "class ", "@")):
+        if doc.startswith(("def ", "async def ", "@")) and f"def {name}(" in doc:
             local_skip |= {"docstring"}
 
         # Build ordered output

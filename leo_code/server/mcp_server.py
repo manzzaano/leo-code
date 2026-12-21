@@ -516,8 +516,12 @@ def _get_context(args: dict) -> str:
         header += (f"[note: no symbol named {', '.join(f'`{_short(m, 60)}`' for m in missing[:3])} "
                    "in the index; below is what matches the rest of the query]\n\n")
     # Cada símbolo ya lleva su archivo: la lista solo hace falta si alguno no lo dice.
+    # Ruta exacta como cabecera de cuerpo (`[f|class] ruta`) o línea `File: ruta`: no basta
+    # con una subcadena (`a.py` dentro de `data.py`).
+    flat = ctx.replace("\\", "/") + "\n"
+    shown = {m.group(1) for m in re.finditer(r"(?:^\[[^\]\n]*\] |^File: )(.+)$", flat, re.M)}
     sources = ("\n\n[sources: " + ", ".join(files) + "]") if files and not all(
-        f.replace("\\", "/") in ctx.replace("\\", "/") for f in files) else ""
+        f.replace("\\", "/") in shown for f in files) else ""
     footer = '\n\n[more: get_context("<symbol>") · graph op=who_calls|impact|guard]'
     return _relativize(header + ctx + sources + footer, repo)
 

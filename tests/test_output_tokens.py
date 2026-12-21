@@ -53,3 +53,20 @@ def test_impact_y_where_resumen_del_resto(tmp_path):
     defs = "".join(f"class K{i}:\n    def run(self):\n        pass\n" for i in range(WHERE_SHOWN + 3))
     out = GraphQuery({c.id: c for c in _caps(tmp_path, defs)}).where("run").render()
     assert out.count("  · ") == WHERE_SHOWN and "+3 more" in out
+
+
+def test_docstring_legitimo_con_arroba_o_def_se_mantiene():
+    for doc in ("@decorator usage here", "def-style: returns x", "class of objects"):
+        out = serialize_context([{"id": "a", "name": "h", "type": "function", "properties": {
+            "signature": "def h(x)", "docstring": doc}}])
+        assert f"Docstring: {doc}" in out
+
+
+def test_impact_muestra_producto_antes_que_tests(tmp_path):
+    from leo_code.core.parser import extract_from_python
+    caps = extract_from_python("def target():\n    pass\n", str(tmp_path / "m.py"))
+    caps += extract_from_python("".join(f"def test_{i}():\n    target()\n" for i in range(30)),
+                                str(tmp_path / "tests" / "test_m.py"))
+    caps += extract_from_python("def prod():\n    target()\n", str(tmp_path / "z.py"))
+    out = GraphQuery({c.id: c for c in caps}).impact("target").render()
+    assert out.split("\n")[1].lstrip(" ·").startswith("prod")
