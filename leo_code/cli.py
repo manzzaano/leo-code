@@ -178,8 +178,14 @@ def cmd_doctor(args) -> int:
     print(f"leo-mcp {__version__} doctor")
     from leo_code import update
     newer = update.refresh(force=True)
-    row("version", None if newer else True,
-        f"{newer} is available - run: {update.update_command()}" if newer else "latest")
+    if newer:
+        row("version", None, f"{newer} is available - run: {update.update_command()}")
+    elif os.getenv("LEO_UPDATE_CHECK") == "0":
+        row("version", None, "not checked (LEO_UPDATE_CHECK=0); `leo-mcp update --check` asks PyPI")
+    elif update.check_failed():
+        row("version", None, "could not reach PyPI (no network or a proxy)")
+    else:
+        row("version", True, "latest")
     py_ok = sys.version_info >= (3, 11)
     row("python", py_ok, f"{platform.python_version()} ({sys.executable})")
     try:
@@ -208,7 +214,7 @@ def cmd_doctor(args) -> int:
     # "no me avisa" tiene dos causas posibles y ninguna es obvia: el hook no está
     # instalado, o lo está apagado. Que se vea aquí.
     # Vale el settings del repo (init) o el del usuario (init --user).
-    texts = [f.read_text(encoding="utf-8", errors="replace")
+    texts = [f.read_text(encoding="utf-8-sig", errors="replace")
              for f in (Path(repo) / ".claude" / "settings.json", _user_settings()) if f.exists()]
 
     def hook_state(module: str) -> bool | None:
@@ -301,8 +307,10 @@ def _install_hook(target: Path, event: str, matcher: str, module: str) -> int:
     entries = hooks[event]
     command = _hook_command(module)
     for group in entries:
+        if not isinstance(group, dict) or not isinstance(group.get("hooks", []), list):
+            continue   # una entrada que no entendemos: no es nuestra, y no se toca
         for h in group.get("hooks", []):
-            if module in str(h.get("command", "")):
+            if isinstance(h, dict) and f"-m {module}" in str(h.get("command", "")):
                 if h.get("command") != command:
                     h["command"] = command   # el entorno cambió de sitio: repuntar
                     _write_json(target, data)
@@ -359,8 +367,19 @@ def _read_config(target: Path) -> tuple[dict | None, str | None]:
 
 def _write_json(target: Path, data: dict) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    # ensure_ascii=False: el texto del usuario (año, ruta con ñ) queda como lo escribió
-    target.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # ensure_ascii=False: el texto del usuario (año, ruta con ñ) queda como lo escribió.
+    # Atómico: un proceso muerto a mitad no deja el settings.json del usuario truncado.
+    # Finales de línea: los que ya tenía el archivo (en Windows salía siempre CRLF).
+    nl = "\n"
+    try:
+        if b"\r\n" in target.read_bytes()[:4096]:
+            nl = "\r\n"
+    except OSError:
+        pass
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline=nl) as f:
+        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, target)
 
 
 def _user_settings() -> Path:
