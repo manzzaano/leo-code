@@ -43,3 +43,38 @@ def test_dart_methods_any_return_type():
              "  void go() {\n    foo(x);\n    if (a) {\n    }\n  }\n}\n", "dart")
     assert {("run", "C"), ("_wrap", "C"), ("go", "C")} <= got
     assert not any(n in ("foo", "if") for n, _ in got)
+
+
+def _s(src, lang):
+    return {(c.type, c.name, c.start_line, c.end_line, (c.properties or {}).get("class"))
+            for c in extract_generic(src, "a", lang)}
+
+
+def test_review_signature_without_body_ends_at_its_last_line():
+    k = _s("interface I {\n    fun x(\n        a: Int\n    )\n    fun y()\n}\nfun f(\n a: Int,\n b: Int\n): Int = a +\n b\n",
+           "kotlin")
+    assert {("function", "x", 2, 4, "I"), ("function", "y", 5, 5, "I"), ("function", "f", 7, 11, None)} <= k
+    sw = _s("protocol P {\n    func a(x: Int) -> Int\n    var y: Int { get }\n    func c(\n        x: Int\n    ) -> Int\n}\n",
+            "swift")
+    assert {("function", "a", 2, 2, "P"), ("function", "c", 4, 6, "P")} <= sw
+
+
+def test_review_nested_parens_and_fake_class_names():
+    assert any(c[1] == "f" for c in _s("func f(cb: (@Sendable (Int) -> Void)?) {\n}\nlet s = #\"enum admin\"#\n", "swift"))
+    names = {c[1] for c in _s("class A {\n    void M() {\n        foreach (var @interface in xs) { }\n"
+                              "        foreach (var record in xs) { }\n    }\n}\n", "csharp")}
+    assert "in" not in names
+    php = {c[1] for c in _s("<?php\nforeach ($enum as $v) {}\n$sig = 'x\nenum even if\n';\n"
+                            "function f($x = array(array(1))) {\n}\n", "php")}
+    assert php == {"f"}
+    dart = _s("extension on String {\n  int get g => 1;\n}\nabstract mixin class X {\n"
+              "  core$_.bool equals(int a) {\n  }\n}\n", "dart")
+    assert {c[1] for c in dart} == {"g", "X", "equals"}
+    assert ("function", "f", 2, 2, "O") in _s("object O {\n  def f[F[_]: Monad](x: F[Int]): F[Int] = x\n}\n", "scala")
+
+
+def test_review_csharp_repeated_modifiers_is_linear():
+    import time
+    t = time.time()
+    extract_generic("public " * 20000, "a", "csharp")
+    assert time.time() - t < 2
