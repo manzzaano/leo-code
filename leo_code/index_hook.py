@@ -35,6 +35,33 @@ def _spawn(cmd: list[str]) -> None:
     subprocess.Popen(cmd, **kw)
 
 
+_RECENT_S = 120
+
+
+def _claim(repo: str) -> bool:
+    """¿Toca lanzar el indexado de `repo`? No si otra sesión lo lanzó hace menos de
+    _RECENT_S: abrir varias sesiones a la vez en el mismo repo lanzaba un indexado por
+    sesión, cada uno con el índice entero en memoria. Ante cualquier fallo, sí (es una
+    optimización, no un candado)."""
+    import hashlib
+    import time
+    from leo_code.update import _cache_dir
+    key = hashlib.sha256(os.path.normcase(os.path.abspath(repo)).encode("utf-8", "surrogatepass"))
+    stamp = _cache_dir() / "run" / f"index-hook-{key.hexdigest()[:16]}"
+    try:
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.close(os.open(stamp, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return True
+        except FileExistsError:
+            if time.time() - stamp.stat().st_mtime < _RECENT_S:
+                return False
+            os.utime(stamp)
+            return True
+    except OSError:
+        return True
+
+
 def run(payload: dict) -> list[str] | None:
     """Lanza el indexado si `cwd` es la raíz de un repo git. Devuelve el comando o None."""
     if os.getenv("LEO_INDEX_HOOK") == "0" or not isinstance(payload, dict):
@@ -51,7 +78,8 @@ def run(payload: dict) -> list[str] | None:
     if os.path.normcase(os.path.abspath(cwd)) == os.path.normcase(str(Path.home())):
         return None
     cmd = [sys.executable, "-P", "-m", "leo_code.cli", "index", cwd]
-    _spawn(cmd)
+    if _claim(cwd):
+        _spawn(cmd)
     return cmd
 
 
