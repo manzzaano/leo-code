@@ -146,3 +146,12 @@ def test_review_b5390d8_interpolated_lambdas_chains_and_unclosed_strings():
         _mask('"\\' * 20000, lang)
         _mask('"${' + '"\\' * 20000, lang)
     assert time.perf_counter() - t < 3   # antes: 44 s
+
+
+def test_scala_defs_without_parens():
+    from leo_code.core.parser_generic import extract_generic
+    src = ("object O {\n  def size = {\n    compute()\n  }\n  def name: String = build()\n"
+           "  override def toString = render()\n  def isEmpty: Boolean\n  val x = 3\n}\n")
+    by = {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", "scala")}
+    assert by["size"] == (2, 4, ["compute"]) and by["name"] == (5, 5, ["build"])
+    assert by["toString"] == (6, 6, ["render"]) and by["isEmpty"] == (7, 7, []) and by["O"][2] == []

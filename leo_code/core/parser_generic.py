@@ -132,7 +132,9 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "import": r"import\s+([\w.]+)",
     },
     "scala": {
-        "function": r"def\s+(\w+)\s*(?:" + _SG + r")?\s*\(" + _JPARAMS + r"\)",
+        # también sin paréntesis: `def size = {`, `def name: String = …`, `override def
+        # toString = …` (antes no eran cápsulas y su cuerpo iba a la clase)
+        "function": r"\bdef\s+(\w+)\s*(?:" + _SG + r")?\s*(?:\(" + _JPARAMS + r"\)|(?=[:=]|\{|\n))",
         "class": r"\b(?:class|trait)[ \t]+" + _NOTNAME + r"(\w+)",
         "object": r"object\s+(\w+)",
         "import": r"import\s+([\w.]+)",
