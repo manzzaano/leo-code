@@ -8,6 +8,7 @@ import bisect
 import hashlib
 import re
 import sys
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable
@@ -37,6 +38,9 @@ class Capsule:
     end_line: int
     language: str
     signature: str
+    # El código del símbolo, comprimido si es largo (ver _content_get). Va antes de `content`:
+    # __init__ asigna los campos en orden y, detrás, pisaría lo que deja el setter.
+    _cz: object = field(default="", init=False, compare=False, repr=False)
     content: str
     docstring: Optional[str] = None
     calls: list[str] = field(default_factory=list)
@@ -57,6 +61,26 @@ class Capsule:
         self.called_by = _interned(self.called_by)
         self.imports = _interned(self.imports)
         self.properties = _interned(self.properties)
+
+
+# `content` comprimido en memoria: el código de los símbolos era la mayor parte de la RAM de
+# un índice (django: 61 MB de 72k símbolos; con zlib, 19,5 MB). Los cortos (atributos,
+# constantes) no ganan nada y se guardan tal cual. Lectura: ~4 µs por símbolo.
+_CZ_MIN = 256
+
+
+def _content_get(self) -> str:
+    v = self._cz
+    return zlib.decompress(v).decode("utf-8", "surrogatepass") if type(v) is bytes else v
+
+
+def _content_set(self, v) -> None:
+    if type(v) is str and len(v) >= _CZ_MIN:
+        v = zlib.compress(v.encode("utf-8", "surrogatepass"), 1)
+    self._cz = v
+
+
+Capsule.content = property(_content_get, _content_set)
 
 
 def _make_id(file_path: str, start_line: int, signature: str) -> str:
@@ -179,30 +203,57 @@ def _resolution_props(node) -> dict:
     return props
 
 
+_SCOPES = (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+           ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _bound(n) -> str | None:
+    """Nombre que liga el nodo `n` en su ámbito, o None."""
+    if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+        return n.id
+    if isinstance(n, ast.arg):
+        return n.arg
+    if isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
+        return n.name
+    if isinstance(n, ast.MatchMapping) and n.rest:
+        return n.rest
+    return None
+
+
+def _uses(node) -> set[str]:
+    """Nombres de llamada o receptores de las llamadas bajo `node` (como `used` en _shadowed)."""
+    out = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call) and (f := call_form(n.func)) and f[1] not in (".", "super()"):
+            out.add(f[1] or f[0])
+    return out
+
+
 def _shadowed(fn, forms) -> list[str]:
-    """Nombres de llamada (`x()`) o receptores (`x.foo()`) de `fn` que `fn` liga como
-    variable local: parámetro, asignación, bucle, `with`, `except`, def anidada…
+    """Nombres de llamada (`x()`) o receptores (`x.foo()`) de `fn` que se ligan como variable
+    local: parámetro, asignación, bucle, `with`, `except`, def anidada…
     Tapan a la def o al import del archivo con ese nombre (`def eval(cls, arg)` con
     `class arg` en el módulo): GraphQuery no los resuelve por el archivo. Los imports
-    locales no cuentan: van en `local_binds`. Sin flujo, también en anidadas: la unión
-    puede salir mayor, nunca menor."""
+    locales no cuentan: van en `local_binds`.
+    Ámbitos: lo que liga `fn` tapa en toda `fn`; lo que liga una lambda, función anidada o
+    comprensión solo cuenta si ese mismo ámbito lo llama (`lambda x: x()` no tapa la `x`
+    del archivo que `fn` llama fuera). Sin flujo: la unión puede salir mayor, nunca menor."""
     used = {r or n for n, r in forms if r not in (".", "super()")}
     out = set()
-    for n in ast.walk(fn):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
-            x = n.id
-        elif isinstance(n, ast.arg):
-            x = n.arg
-        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
-            x = n.name
-        elif isinstance(n, ast.MatchMapping) and n.rest:
-            x = n.rest
-        elif isinstance(n, _DEFS) and n is not fn:
-            x = n.name
-        else:
+    stack = list(ast.iter_child_nodes(fn))
+    while stack:
+        n = stack.pop()
+        if isinstance(n, _SCOPES):
+            if isinstance(n, _DEFS) and n.name in used:
+                out.add(n.name)                  # el nombre de una def anidada es de `fn`
+            inner = _uses(n) & used
+            if inner:
+                out.update(x for m in ast.walk(n) if (x := _bound(m)) in inner)
             continue
+        x = _bound(n)
         if x in used:
             out.add(x)
+        stack.extend(ast.iter_child_nodes(n))
     return sorted(out)
 
 
