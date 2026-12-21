@@ -10,6 +10,11 @@ from pathlib import Path
 
 from leo_code.core.parser import Capsule, _make_id
 
+# genéricos de Java con dos niveles de anidación: `Map<String, List<Integer>>`, `<T extends Comparable<T>>`
+_JG = r"<(?:[^<>\n]|<(?:[^<>\n]|<[^<>\n]*>)*>)*>"
+# parámetros, también en varias líneas y con anotaciones `@Named("x")`
+_JPARAMS = r"((?:[^()]|\([^()]*\))*?)"
+
 _LANG_PATTERNS: dict[str, dict[str, str]] = {
     "javascript": {
         "function": r"(?:async\s+)?function\s+(\w+)\s*\((.*?)\)",
@@ -46,12 +51,15 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "use": r"use\s+(.+?);",
     },
     "java": {
-        "method": r"(?:public|private|protected)\s+(?:static\s+)?(?:final\s+)?(?:\w+(?:<[^>]+>)?\s+)?(\w+)\s*\((.*?)\)",
-        # sin modificador de acceso (paquete): `void bar() {`, `static <T> List<T> of(…)`
-        "pkg_method": (r"^[ \t]*(?:(?:static|final|abstract|synchronized|native|default)\s+)*"
-                       r"(?:<[^>\n]+>\s+)?(?!(?:return|new|else|throw|case|yield|package|import|record|class|interface|enum)\b)"
-                       r"[A-Za-z_][\w.]*(?:<[^>\n]*>)?(?:\[\])*\s+(\w+)\s*\(([^)\n]*)\)"
-                       r"(?!\s*default\b)(?=[^;{=\n]*\{)"),
+        "method": (r"(?:public|private|protected)\s+(?:(?:static|final|abstract|synchronized|native|default)\s+)*"
+                   r"(?:" + _JG + r"\s+)?(?:[\w.]+(?:" + _JG + r")?(?:\[\])*\s+)?(\w+)\s*\(" + _JPARAMS + r"\)"),
+        # sin modificador de acceso (paquete): `void bar() {`, `static <T> List<T> of(…)`,
+        # `@Override String toString() {`; parámetros en varias líneas
+        "pkg_method": (r"^[ \t]*(?:@[\w.]+(?:\([^)\n]*\))?[ \t]+)*"
+                       r"(?:(?:static|final|abstract|synchronized|native|default)\s+)*"
+                       r"(?:" + _JG + r"\s+)?(?!(?:return|new|else|throw|case|yield|package|import|record|class|interface|enum)\b)"
+                       r"[A-Za-z_][\w.]*(?:" + _JG + r")?(?:\[\])*[ \t]+(\w+)\s*\(" + _JPARAMS + r"\)"
+                       r"(?!\s*default\b)(?=[^;{=]*\{)"),
         "class": r"(?:public\s+)?(?:abstract\s+)?class\s+(\w+)",
         "interface": r"(?:public\s+)?interface\s+(\w+)",
         "enum": r"(?:public\s+)?enum\s+(\w+)",
@@ -338,6 +346,8 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
         return None
 
     params = (groups[1] if len(groups) > 1 else "") or ""   # grupo opcional: None
+    if "\n" in params:   # parámetros en varias líneas: la firma en una
+        params = re.sub(r"\s+", " ", params).strip()
 
     type_map = {
         "function": "function", "arrow": "function", "method": "function", "def": "function",

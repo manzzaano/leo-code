@@ -56,3 +56,14 @@ def test_loose_call_does_not_cross_languages():
     caller = next(c for c in py if c.name == "caller")
     _, groups = gq._hop_groups(caller, strict=True)
     assert all(t.language == "python" for g in groups for t in g)
+
+
+def test_java_generics_annotations_and_multiline_params(tmp_path):
+    caps = _caps(tmp_path, "G.java", "class A {\n    Map<String, List<Integer>> nested(int a) {\n        return null;\n    }\n"
+                 "    <T extends Comparable<T>> T gen(T a) {\n        return a;\n    }\n"
+                 "    @Override String toString() {\n        return \"\";\n    }\n"
+                 "    public <T> TypeAdapter<T> create(Gson gson,\n            TypeToken<T> type) {\n        return null;\n    }\n"
+                 "    String s = call(a, b);\n}\n")
+    for name in ("nested", "gen", "toString", "create"):
+        assert caps[("function", name)] == "A", name
+    assert ("function", "call") not in caps
