@@ -288,11 +288,12 @@ def _compress_code_gen(all_capsules: list[Capsule]) -> str:
     files = {}
 
     for c in all_capsules:
-        parts = c.file_path.replace("\\", "/").split("/")
-        for i in range(len(parts) - 1):
-            dirs.add("/".join(parts[:i+1]))
         if c.file_path not in files:
             files[c.file_path] = c.language
+    for fp in files:   # carpetas por archivo, no por símbolo (en django, 1M de joins)
+        parts = fp.replace("\\", "/").split("/")
+        for i in range(len(parts) - 1):
+            dirs.add("/".join(parts[:i+1]))
 
     lines = ["Estructura del repositorio:"]
     for d in sorted(dirs):

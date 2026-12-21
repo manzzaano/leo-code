@@ -19,6 +19,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import functools
 import re
 import sys
 import threading
@@ -674,19 +675,33 @@ def discriminant_short_words(short_words: set[str], caps: dict) -> set[str]:
     if not short_words:
         return set()
     stems: dict[str, set] = {}
-    for c in caps.values():
-        stem = Path(c.file_path or "").stem.lower()
-        for w in short_words & set(re.split(r"[_\-.]", stem)):
+    for fp in {c.file_path for c in caps.values()}:   # por archivo, no por símbolo
+        stem, parts = _stem_parts(fp)
+        for w in short_words & parts:
             stems.setdefault(w, set()).add(stem)
     return {w for w in short_words if 0 < len(stems.get(w, ())) <= _SHORT_MAX_FILES}
 
 
-def _name_parts(name: str) -> set[str]:
+@functools.lru_cache(maxsize=16384)
+def _stem_parts(file_path: str | None) -> tuple[str, frozenset]:
+    """(stem en minúsculas, sus partes): con caché. Path(...).stem en cada símbolo de cada
+    consulta eran ~300k llamadas y la mitad del tiempo de get_context en django."""
+    stem = Path(file_path or "").stem.lower()
+    return stem, frozenset(re.split(r"[_\-.]", stem))
+
+
+@functools.lru_cache(maxsize=16384)
+def _stem(file_path: str | None) -> str:
+    return Path(file_path or "").stem
+
+
+@functools.lru_cache(maxsize=65536)
+def _name_parts(name: str) -> frozenset[str]:
     """Partes de un símbolo: snake_case y camelCase ('CVMorpher' → {cv, morpher})."""
     out = set()
     for chunk in re.split(r"[_\-.]", name or ""):
         out.update(p.lower() for p in re.findall(r"[A-Z]+(?![a-z])|[A-Z][a-z]*|[a-z]+|\d+", chunk))
-    return out
+    return frozenset(out)
 
 
 # Sin cuerpo que mostrar: imports, cabeceras de archivo y campos de dataclass.
@@ -814,10 +829,15 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     # ruta DENTRO del repo, para casar palabras de la pregunta: con la absoluta, «data»
     # casaba con todo lo que viva bajo C:/Users/…/AppData (y «code» con todo leo-code)
     rel: dict[str, str] = {}
+    by_file: dict[str, str | None] = {}   # abspath una vez por archivo, no por símbolo
     for k, v in all_caps.items():
-        p = os.path.abspath(v.file_path)
-        if p.startswith(repo_prefix) or p == repo:
-            rel[k] = p[len(repo_prefix):].lower().replace("\\", "/")
+        r = by_file.get(v.file_path, "")
+        if r == "":
+            p = os.path.abspath(v.file_path)
+            r = by_file[v.file_path] = (p[len(repo_prefix):].lower().replace("\\", "/")
+                                        if p.startswith(repo_prefix) or p == repo else None)
+        if r is not None:
+            rel[k] = r
     caps = {k: all_caps[k] for k in rel}
     vs = _get_vector_store(repo)
 
@@ -872,13 +892,12 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
 
     # Detect files named explicitly in query (e.g. "pipeline.py" → all capsules from that file)
     specific_file_paths: set[str] = set()
-    for c in caps.values():
-        stem = Path(c.file_path).stem.lower()
+    for fp in {c.file_path for c in caps.values()}:
+        stem, parts = _stem_parts(fp)
         if stem.startswith("__"):
             continue  # "init" no nombra los __init__.py (sin esto, la query de `leo-mcp init` traía 5)
-        parts = set(re.split(r"[_\-.]", stem))
         if any(w == stem or w == stem.replace("_", "") for w in rest_words) or (rest_short & parts):
-            specific_file_paths.add(c.file_path)
+            specific_file_paths.add(fp)
     specific_file_paths |= {c.file_path for k, c in caps.items() if rel[k] in path_files}
 
     specific_match: list = []  # ALL capsules from explicitly-named files (highest priority)
@@ -921,7 +940,7 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
                               not _written_identifier(c.name.split(".")[-1], query),
                               c.name.split(".")[-1] not in query))
     loose_match.sort(key=lambda c: (_demoted(c, query_parts),
-                                    -len(query_parts & set(code_tokens(f"{c.name} {Path(c.file_path).stem}")))))
+                                    -len(query_parts & set(code_tokens(f"{c.name} {_stem(c.file_path)}")))))
     specific_match.sort(
         key=lambda c: (
             -_dir_priority(c),
@@ -960,7 +979,7 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     if path_dirs:
         dir_match = [c for k, c in caps.items() if _in_dir(k) and c.id not in exact_ids]
         dir_match.sort(key=lambda c: (c.type in _NO_BODY, -len(query_parts & set(
-            code_tokens(f"{c.name} {Path(c.file_path).stem}")))))
+            code_tokens(f"{c.name} {_stem(c.file_path)}")))))
         dir_match = dir_match[:30]
 
     # Fast start: cargar el encoder cuesta ~9s por proceso. Con el encoder frío,
