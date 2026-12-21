@@ -270,7 +270,43 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
 
     attach_owner_classes(capsules)
     _own_class_calls(capsules, lines, language, masked, pairs, newlines)
+    _drop_nested_headers(capsules, masked if masked is not None else content, newlines)
     return capsules
+
+
+def _drop_nested_headers(caps: list[Capsule], text: str, newlines: list[int]) -> None:
+    """La cabecera de un método anidado (clase anónima, función local) no es una llamada
+    del que lo contiene: `void f() { new Runnable() { public void run() {…} }; }` daba a f
+    una llamada a `run` (gson ~170, okhttp ~560). Se quita si el nombre no aparece seguido
+    de `(`, `[` o `<` más veces que defs con ese nombre hay dentro. Las llamadas del anidado se quedan
+    también en el de fuera: impact las necesita."""
+    funcs = sorted((c for c in caps if c.type == "function" and c.calls),
+                   key=lambda c: (c.start_line, -c.end_line))
+    if len(funcs) < 2:
+        return
+    starts = [0] + [n + 1 for n in newlines]
+    off = lambda ln: starts[ln - 1] if ln - 1 < len(starts) else len(text)
+    defs = sorted(((c.start_line, c.end_line, c.name) for c in caps if c.type == "function"))
+    def_starts = [d[0] for d in defs]
+    for f in funcs:
+        if f.end_line == f.start_line:   # de una línea: lo de esa línea no se sabe si está dentro
+            continue
+        # anidadas: empiezan en una línea posterior (las de la misma línea, no: miles de
+        # miembros en una línea generada eran cuadráticos)
+        lo, hi = bisect_right(def_starts, f.start_line), bisect_right(def_starts, f.end_line)
+        inner: dict[str, int] = {}
+        for a, b, name in defs[lo:hi]:
+            if b <= f.end_line and name in f.calls:
+                inner[name] = inner.get(name, 0) + 1
+        if not inner:
+            continue
+        body = text[off(f.start_line):off(f.end_line + 1)]
+        drop = {name for name, n in inner.items()
+                # también con genéricos (`def flatMap[A](…) = fm.flatMap(x)`: la cabecera
+                # cuenta y la llamada de verdad hace que se quede)
+                if len(re.findall(r"(?<![\w$])" + re.escape(name) + r"\s*[(\[<]", body)) <= n}
+        if drop:
+            f.calls = [c for c in f.calls if c not in drop]
 
 
 def _match_name(match: re.Match) -> str:
@@ -584,6 +620,11 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
             stop = end_pos
         stop = min(max(stop, match.end()), match.end() + 100_000)
         calls = _find_calls_in_block(masked[match.end():stop], language)
+    elif ptype in _IMPORT_TYPES:
+        # un import no llama a nada ni llega al final del archivo: antes heredaba todas las
+        # llamadas del archivo y salía en who_calls (gson: 58 % de las citas eran imports)
+        end_lineno = _find_block_end(lines, lineno, language) if ptype == "import_block" else lineno
+        calls = []
     else:
         end_lineno = _find_block_end(lines, lineno, language)
         calls = None
