@@ -244,7 +244,10 @@ def cmd_doctor(args) -> int:
         row("guard hook", None, "not installed here (run: leo-mcp init)")
     row("cache", None, str(engine._CACHE_DIR))
     idx_path = engine.repo_index_path(repo)
-    row("repo", None, f"{repo} - " + ("indexed" if idx_path.exists() else "not indexed yet (run: leo-mcp index)"))
+    if not os.path.isdir(repo):
+        row("repo", False, f"not a directory: {repo}")
+    else:
+        row("repo", None, f"{repo} - " + ("indexed" if idx_path.exists() else "not indexed yet (run: leo-mcp index)"))
     if util.find_spec("sentence_transformers") and not engine.SEMANTIC:
         row("note", None, "semantic packages installed but off (set LEO_SEMANTIC=1 to use them)")
 

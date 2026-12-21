@@ -1131,11 +1131,24 @@ def detect_language(file_path: str) -> str:
     return EXT_LANG.get(suffix, "text")
 
 
+def read_source(path: str) -> str:
+    """Texto de un archivo de código. Con BOM (UTF-8 o UTF-16, típico de editores de
+    Windows) se quita o se decodifica: antes un `.py` con BOM daba SyntaxError y uno en
+    UTF-16 UnicodeDecodeError, y el archivo desaparecía del grafo sin aviso."""
+    raw = Path(path).read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16")
+    else:
+        text = raw.decode("utf-8-sig")
+    # read_text traducía \r\n y \r a \n (modo texto): lo mismo, o cambiarían las líneas
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def extract_from_file(path: str, language: str = "python") -> list[Capsule]:
     """Extrae cápsulas de un archivo. Selecciona parser según lenguaje."""
     if language == "image":
         return extract_image_capsule(path)
-    content = Path(path).read_text(encoding="utf-8")
+    content = read_source(path)
     if language == "python":
         return extract_from_python(content, path)
     if language == "text":

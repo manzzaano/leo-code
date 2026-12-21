@@ -15,6 +15,7 @@ import gzip
 import hashlib
 import json
 import os
+import sys
 import subprocess
 import threading
 from collections import defaultdict
@@ -161,7 +162,7 @@ class Indexer:
             if cap and len(files) > cap:
                 raise ValueError(
                     f"{repo} is not a git repository and has more than {cap:,} files, so it is "
-                    "not indexed. Pass repo_path with the project folder inside it "
+                    "not indexed. Point it (repo_path, or the CLI argument) at the project folder inside it "
                     "(or raise LEO_MAX_WALK_FILES).")
         return files
 
@@ -181,6 +182,8 @@ class Indexer:
             if not junk:
                 with open(path, "rb") as f:
                     junk = max(len(line) for line in f.read(65536).split(b"\n")) > 1000
+        except PermissionError:
+            return False   # no es basura: que el parseo falle y el aviso de ilegibles lo diga
         except OSError:
             return True
         if junk:
@@ -219,6 +222,7 @@ class Indexer:
 
         stats = defaultdict(lambda: {"files": 0, "capsules": 0})
         count = 0
+        unreadable: list[str] = []
 
         with ThreadPoolExecutor(max_workers=self._max_workers) as executor:
             futures = {
@@ -228,8 +232,10 @@ class Indexer:
             for future in as_completed(futures):
                 path, lang = futures[future]
                 capsules, lang_out, n, error = future.result()
-                if error and verbose:
-                    print(f"  [!] error in {path.relative_to(repo)}: {error}")
+                if error:
+                    unreadable.append(f"{path.relative_to(repo)} ({error.split(': ', 1)[0][:60]})")
+                    if verbose:
+                        print(f"  [!] error in {path.relative_to(repo)}: {error}")
                 if n:
                     with self._capsules_lock:
                         for c in capsules:
@@ -246,6 +252,9 @@ class Indexer:
 
         total_files = sum(s["files"] for s in stats.values())
         print(f"[indexer] {total_files} files, {count} symbols")
+        if unreadable:   # sin permisos, codificación rara...: que no desaparezcan sin aviso
+            print(f"[indexer] {len(unreadable)} file(s) could not be read: "
+                  + "; ".join(unreadable[:5]) + (" ..." if len(unreadable) > 5 else ""), file=sys.stderr)
         for lang, s in sorted(stats.items()):
             print(f"  {lang}: {s['files']} files, {s['capsules']} symbols")
         by_type = defaultdict(int)
