@@ -157,12 +157,19 @@ def check_e(repos):
     # Sin esto, una pasada completa del GC cae o no dentro del tramo según la basura que
     # dejó lo anterior: ordenar las cápsulas (74k tuplas temporales) subió django de 19,8
     # a 26,1 µs en CI sin añadir trabajo (con colecta previa, 14,3 vs 15,0 µs: igual).
-    gc.collect()
-    t0 = time.perf_counter()
-    caps = {c.id: c for c in engine._repo_caps(idx, os.path.abspath(repo))}
-    link_http_edges(caps)
-    gq = GraphQuery(caps)
-    per_symbol = (time.perf_counter() - t0) / max(n, 1) * 1e6
+    # La mejor de 3: en CI el mismo código dio 14,4 y 22,9 µs (21/12) por ruido de la
+    # máquina; el mínimo es lo que cuesta el código. La caché HTTP de cada cápsula se vacía
+    # en cada vuelta para medir siempre en frío.
+    per_symbol = float("inf")
+    for _ in range(3):
+        for c in idx.get_capsules().values():
+            c._http_scan = None
+        gc.collect()
+        t0 = time.perf_counter()
+        caps = {c.id: c for c in engine._repo_caps(idx, os.path.abspath(repo))}
+        link_http_edges(caps)
+        gq = GraphQuery(caps)
+        per_symbol = min(per_symbol, (time.perf_counter() - t0) / max(n, 1) * 1e6)
 
     # (e2) Lo que paga de verdad cada edición: rehacer el grafo tras re-parsear UN archivo
     # (el de más símbolos) como lo hace `mcp_server._repo_graph`: sync sustituye sus
