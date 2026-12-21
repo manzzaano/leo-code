@@ -67,9 +67,13 @@ HINT = ("leo-mcp is connected and indexes this repository (exact call graph from
 def main() -> int:
     from leo_code.guard_hook import read_payload   # UTF-8 también en Windows
     try:
-        if run(read_payload()) and os.getenv("LEO_SESSION_HINT") != "0":
-            sys.stdout.write(json.dumps({"hookSpecificOutput": {
-                "hookEventName": "SessionStart", "additionalContext": HINT}}))
+        if run(read_payload()):
+            from leo_code.update import notice   # sin red: lo que ya comprobó el servidor
+            parts = [HINT] if os.getenv("LEO_SESSION_HINT") != "0" else []
+            parts += [n for n in (notice(),) if n]
+            if parts:
+                sys.stdout.write(json.dumps({"hookSpecificOutput": {
+                    "hookEventName": "SessionStart", "additionalContext": " ".join(parts)}}))
     except BaseException:   # SystemExit(2) incluido: exit 2 es un bloqueo en Claude Code
         pass   # un fallo del hook no puede molestar al abrir sesión
     return 0

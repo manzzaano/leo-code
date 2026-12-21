@@ -13,6 +13,7 @@ def _which(running=None, on_path=None):
 
 
 def _setup(monkeypatch, **kw):
+    monkeypatch.setattr(cli, "_launch_through_python", lambda exe: False)
     monkeypatch.setattr(cli.sysconfig, "get_path", lambda _: SCRIPTS)
     monkeypatch.setattr(cli.shutil, "which", _which(**kw))
     monkeypatch.delenv("LEO_MCP_FROM", raising=False)

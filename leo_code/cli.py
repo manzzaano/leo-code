@@ -77,6 +77,20 @@ _EPHEMERAL_WHY = ("leo-mcp is running from a temporary cache (npx, uvx or pipx r
 _INSTALL_HINT = "`uv tool install leo-mcp` (or `pipx install leo-mcp`)"
 
 
+def _launch_through_python(exe: str) -> bool:
+    """Windows y leo-mcp instalado con pip en este entorno: la config arranca `python -m`.
+    Con el lanzador leo-mcp.exe en marcha (una sesión abierta) pip no puede reemplazarlo y
+    `leo-mcp update` no podría actualizar; python.exe no lo toca una actualización de leo-mcp.
+    Las tools de uv y pipx no hacen falta: sus lanzadores en marcha están fuera del entorno."""
+    if os.name != "nt":
+        return False
+    here = shutil.which("leo-mcp", path=sysconfig.get_path("scripts"))
+    if not here or os.path.normcase(os.path.abspath(exe)) != os.path.normcase(os.path.abspath(here)):
+        return False
+    from leo_code.update import install_method
+    return install_method() in ("pip", "dev")
+
+
 def _launch() -> list[str]:
     """Comando que el cliente MCP ejecutará.
 
@@ -87,6 +101,8 @@ def _launch() -> list[str]:
     """
     for exe in (shutil.which("leo-mcp", path=sysconfig.get_path("scripts")), shutil.which("leo-mcp")):
         if exe and not _ephemeral(exe):
+            if _launch_through_python(exe):
+                return [sys.executable, "-m", "leo_code.cli"]
             return [exe]
     return ["uvx", "--from", os.environ.get("LEO_MCP_FROM", f"leo-mcp=={__version__}"), "leo-mcp"]
 
@@ -160,6 +176,10 @@ def cmd_doctor(args) -> int:
         print(f"  [{mark}] {name:<11} {detail}")
 
     print(f"leo-mcp {__version__} doctor")
+    from leo_code import update
+    newer = update.refresh(force=True)
+    row("version", None if newer else True,
+        f"{newer} is available - run: {update.update_command()}" if newer else "latest")
     py_ok = sys.version_info >= (3, 11)
     row("python", py_ok, f"{platform.python_version()} ({sys.executable})")
     try:
@@ -466,11 +486,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-hook", action="store_true",
                    help="do not install the hooks (Claude Code only)")
     p.add_argument("repo", nargs="?", default=".")
+    p = sub.add_parser("update", help="update leo-mcp to the latest version, however it was installed")
+    p.add_argument("--check", action="store_true", help="only say whether a newer version exists")
     args = ap.parse_args(argv)
     if args.cmd not in (None, "serve"):
         for stream in (sys.stdout, sys.stderr):
             stream.reconfigure(errors="replace")  # consolas cp1252 de Windows
-    handler = {"index": cmd_index, "doctor": cmd_doctor, "init": cmd_init}.get(args.cmd, cmd_serve)
+    from leo_code.update import cmd_update
+    handler = {"index": cmd_index, "doctor": cmd_doctor, "init": cmd_init,
+               "update": cmd_update}.get(args.cmd, cmd_serve)
     return handler(args)
 
 
