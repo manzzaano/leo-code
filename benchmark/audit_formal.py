@@ -273,7 +273,10 @@ def check_f(repos):
     """
     repo = os.path.abspath(max(repos, key=lambda r: sum(1 for _ in Path(r).rglob("*.py"))))
     peaks = []
-    with tempfile.TemporaryDirectory() as cache:
+    # ignore_cleanup_errors: en Windows el antivirus o el indexador de búsqueda retienen un
+    # momento el index.json.gz recién escrito y el rmtree fallaba con WinError 32 aunque el
+    # hijo ya hubiera salido (falló así en CI una vez, sin relación con el cambio)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as cache:
         for _ in ("frío", "caliente"):
             out = subprocess.run([sys.executable, __file__, "--mem-child", repo, cache],
                                  capture_output=True, text=True, timeout=1800)
