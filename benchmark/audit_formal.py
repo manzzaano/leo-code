@@ -136,7 +136,7 @@ def check_e(repos):
     real (medido: 15 s a 300k símbolos antes de acotarlo, 1,4 s después).
 
     Dos cosas que no pueden volver a romperse:
-      1. la reconstrucción (filtro por repo + frontera HTTP + índices) ≤ 26 µs/símbolo;
+      1. la reconstrucción (filtro por repo + frontera HTTP + índices) ≤ 24 µs/símbolo;
       2. la escritura del índice NO ocurre dentro de la llamada (reescribir el .json.gz
          completo son ~9 s a 300k símbolos).
     Es una red contra regresiones de complejidad, no un benchmark de la máquina. El margen
@@ -194,10 +194,9 @@ def check_e(repos):
     # cachés frías) dominan y el µs/símbolo sale alto sin que nada vaya mal. Medido:
     # 19 µs/símbolo con 2,5k símbolos y 4,5 µs con 300k. Lo que el gate persigue es una
     # regresión de COMPLEJIDAD, así que el límite lleva un término fijo.
-    # 26 y no 24 (21/12): el código de los símbolos se guarda comprimido (−21 MB en django) y
-    # la frontera HTTP lo descomprime: +1,3-1,4 µs/símbolo constantes (local 15,1 → 16,5;
-    # CI ~21 → ~23), no un cambio de complejidad. Una regresión O(n²) sigue saltando de largo.
-    budget = 26 + 40_000 / max(n, 1)
+    # 21/12: con el código de los símbolos comprimido (umbral 1024) CI midió 14,4 µs en
+    # django; con umbral 256 había dado 26,1 una vez. El límite sigue en 24.
+    budget = 24 + 40_000 / max(n, 1)
     # (e2): 1,4-1,5 µs en local con update (antes, GraphQuery desde cero: 7,0-7,8). El
     # límite absoluto solo frena desastres; lo que caza perder la caché HTTP (~+6 µs) es la
     # proporción con la reconstrucción en frío del MISMO proceso, que no depende de la
