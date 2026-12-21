@@ -324,7 +324,8 @@ def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, maske
         if language in _KW_LANGS:
             from leo_code.core.parser_keyword import strip_headers
             own = strip_headers(own, language)
-        k.calls = _find_calls_in_block(own, language)
+        # sin su propio nombre: `class A(x: Int)` (Kotlin, Scala) no es una llamada a A
+        k.calls = [c for c in _find_calls_in_block(own, language) if c != k.name]
 
 
 _OWNER_TYPES = {"class"}
@@ -526,6 +527,13 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
             # firma en varias líneas sin cuerpo (`fun f(\n a: Int\n): Int = a`): hasta su fin
             if ctype == "function":
                 end_lineno = max(lineno, bisect_right(newlines or [], max(stop, match.end()) - 1) + 1)
+            if language == "scala":   # Scala 3: `class A:` / `def f =` con el cuerpo indentado
+                ind_end = _indent_block_end(masked.split("\n") if mlines is None else mlines, lineno,
+                                            bisect_right(newlines or [], match.end() - 1) + 1)
+                if ind_end > end_lineno:
+                    end_lineno = ind_end
+                    stop = (newlines[end_lineno - 1] if newlines and end_lineno - 1 < len(newlines)
+                            else len(masked))
         else:
             stop = end_pos
         stop = min(max(stop, match.end()), match.end() + 100_000)
@@ -597,6 +605,30 @@ def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = Fal
         if masked[close + 1:stop].strip():
             close = stop - 1
     return close
+
+
+def _indent_block_end(mlines: list[str], lineno: int, head_line: int) -> int:
+    """Fin de un bloque por indentación (Scala 3): la cabecera acaba en `:`, `=`, `=>` o
+    `with` en la línea donde acaba la cabecera y la siguiente con texto está más
+    sangrada que la declaración. Llega a la última línea más sangrada (y a su `end X`)."""
+    ind = lambda t: len(t) - len(t.lstrip(" \t"))
+    base = ind(mlines[lineno - 1])
+    for h in range(head_line, min(head_line, len(mlines)) + 1):
+        t = mlines[h - 1].rstrip()
+        if not re.search(r"(?:[:=]|=>|\bwith)$", t) or re.search(r"::$", t):
+            continue
+        end, j = h, h
+        while j < len(mlines):
+            t2 = mlines[j]
+            if t2.strip():
+                if ind(t2) <= base:
+                    if ind(t2) == base and re.match(r"\s*end\b", t2):
+                        end = j + 1
+                    break
+                end = j + 1
+            j += 1
+        return end if end > h else lineno
+    return lineno
 
 
 def _header_has_eq(masked: str, pos: int, i: int) -> bool:

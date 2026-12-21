@@ -221,3 +221,16 @@ def test_review_45a458f_generic_eq_and_annotations():
     assert k["f"] == (2, 6, ["aone", "bone"]) and k["C"][2] == []
     k = spans('class C {\n @get:jvmName("xx") fun m() { aone() }\n}\n', "kotlin")
     assert k["C"][2] == [] and k["m"][2] == ["aone"]
+
+
+def test_scala3_indentation_blocks():
+    from leo_code.core.parser_generic import extract_generic
+    src = ("class Account(owner: String):\n  private var bal = initBal()\n\n  def deposit(x: Int): Unit =\n"
+           "    bal += x\n    logIt(x)\n\n  def show = render(bal)\nend Account\n\nobject Main:\n"
+           "  def main(args: Array[String]): Unit =\n    run()\n\nclass Old {\n  def gg() = gone()\n}\n")
+    by = {c.name: (c.start_line, c.end_line, sorted(c.calls), (c.properties or {}).get("class"))
+          for c in extract_generic(src, "a", "scala")}
+    assert by["Account"] == (1, 9, ["initBal"], None)
+    assert by["deposit"] == (4, 6, ["logIt"], "Account") and by["show"][3] == "Account"
+    assert by["Main"][:2] == (11, 13) and by["main"] == (12, 13, ["run"], "Main")
+    assert by["Old"] == (15, 17, [], None)
