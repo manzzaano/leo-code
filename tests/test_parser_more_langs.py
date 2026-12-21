@@ -88,3 +88,40 @@ def test_same_line_class_and_method_backticks_and_keyword_names():
     assert ("function", "returns 200 when ok", 2, 4, "T") in k
     php = {c[1] for c in _s("<?php\nclass P {\n  public function catch($e) {\n  }\n}\nif ($a) {}\n", "php")}
     assert php == {"P", "catch"}
+
+
+def test_masking_interpolation_nested_comments_raw_strings():
+    from leo_code.core.parser_generic import extract_generic
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    kt = spans('class A {\n  fun a() {\n    val s = "x ${if (b) "}" else "y"} z"\n    one()\n  }\n'
+               '  fun b() { two() }\n}\n', "kotlin")
+    assert kt["a"] == (2, 5, ["one"]) and kt["A"][2] == []
+    sw = spans('class A {\n  func a() {\n    let s = "x \\(d["}"]!) z"\n    one()\n  }\n}\n', "swift")
+    assert sw["a"] == (2, 5, ["one"])
+    da = spans('class A {\n  void a() {\n    var s = "x ${m["}"]} z";\n    one();\n  }\n}\n', "dart")
+    assert da["a"] == (2, 5, ["one"])
+    rs = spans("/* a /* nested */ fn fake() { } */\nfn real() {\n    one();\n}\n", "rust")
+    assert set(rs) == {"real"}
+    cs = spans('class A {\n  void N() { var r = """\n  } "quoted" {\n  """; two(); }\n}\n', "csharp")
+    assert cs["N"] == (2, 4, ["two"])
+
+
+def test_expression_bodies_that_open_a_block():
+    from leo_code.core.parser_generic import extract_generic
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    sc = spans("class A {\n  def a() = {\n    one()\n  }\n  def b(): Int = two()\n  def c() =\n    three()\n}\n",
+               "scala")
+    assert (sc["a"], sc["b"], sc["c"], sc["A"][2]) == ((2, 4, ["one"]), (5, 5, ["two"]), (6, 7, ["three"]), [])
+    kt = spans("class A {\n  fun a() = run {\n    one()\n  }\n  fun b() = two()\n}\n", "kotlin")
+    assert (kt["a"], kt["b"]) == ((2, 4, ["one"]), (5, 5, ["two"]))
+
+
+def test_masking_is_linear_on_unclosed_nested_comments():
+    import time
+    from leo_code.core.parser_generic import _mask
+    t = time.perf_counter()
+    _mask("/* " + "a /* b " * 50000, "rust")   # antes: 85 s
+    _mask('"' + "${" * 50000, "kotlin")
+    assert time.perf_counter() - t < 5

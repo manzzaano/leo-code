@@ -380,6 +380,10 @@ def _mask(content: str, language: str) -> str:
         return rx.sub(lambda m: re.sub(r"[^\n]", "\x01", m.group(0)), content)
     # `|\Z`: un `/*` sin cerrar llega al final de una vez (sin, cada `/*` recorría el resto)
     parts = [r"/\*[\s\S]*?(?:\*/|\Z)"]
+    if language == "rust":   # los comentarios de bloque se anidan: /* a /* b */ fn x() {} */
+        # (dos niveles; alternativas sin ambigüedad y el interior sin cerrar llega al final:
+        # lineal, un `/*` suelto con muchos `/*` dentro no recorre el archivo por cada uno)
+        parts = [r"/\*(?:[^/*]|/(?!\*)|\*(?!/)|/\*(?:[^*]|\*(?!/))*(?:\*/|\Z))*(?:\*/|\Z)"]
     if language in ("java", "kotlin", "scala", "swift", "dart"):
         parts.append(r'"""[\s\S]*?(?:"""|\Z)')
     # sin cerrar llegan al final (`|\Z`): si no, cada apertura recorría el resto del archivo.
@@ -389,7 +393,17 @@ def _mask(content: str, language: str) -> str:
     if language == "swift":
         parts.append(r'(?P<sw>#+)"[\s\S]*?(?:"(?P=sw)|\Z)')               # #"…"#, #"""…"""#
     if language == "csharp":
+        parts.append(r'\$*(?P<cr>"{3,})[\s\S]*?(?:(?P=cr)|\Z)')         # raw """…""" (C# 11)
         parts.append(r'\$?@\$?"(?:[^"]|"")*"')                     # @"C:\dir\" con "" dentro
+    # interpolación con strings dentro: "a ${if (b) "}" else "c"} d" (Kotlin, Dart, Scala) o
+    # "a \(d["}"]) b" (Swift); el `"` interior cerraba el string y la `}` descuadraba el cuerpo
+    _inner = r'(?:[^{}()"\'\n]|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|\{[^{}\n]*\}|\([^()\n]*\))*'
+    if language in ("kotlin", "dart", "scala"):
+        parts.append(r'"(?:\\.|\$\{' + _inner + r'\}|[^"\\\n])*"')
+        if language == "dart":
+            parts.append(r"'(?:\\.|\$\{" + _inner + r"\}|[^'\\\n])*'")
+    if language == "swift":
+        parts.append(r'"(?:\\\(' + _inner + r'\)|\\.|[^"\\\n])*"')
     if language in ("c", "cpp", "objectivec"):
         parts.append(r'\b(?:u8|[uUL])?R"(?P<rd>[^(\s"]*)\([\s\S]*?(?:\)(?P=rd)"|\Z)')   # R"(…)"
     if language == "php":
@@ -581,14 +595,27 @@ def _body_open(masked: str, pos: int, expr_eq: bool = False, no_semi: bool = Fal
                 return i
             if ch in ";}":
                 return -i - 1
-            if expr_eq and ch == "=" and masked[i + 1:i + 2] != "=":
+            if expr_eq and ch == "=" and masked[i + 1:i + 2] not in ("=", ">"):
+                # `def a() = {` (Scala) / `fun a() =\n{`: el bloque es el cuerpo, no una
+                # expresión de una línea (su cuerpo y sus llamadas acababan en la clase)
+                j = i + 1
+                while j < n and masked[j] in " \t\r\n":
+                    j += 1
+                if j < n and masked[j] == "{":
+                    return j
                 nl = masked.find("\n", i)
                 semi = masked.find(";", i)
                 # `= a +\n    b`: la expresión sigue mientras la línea acabe en operador
                 while nl >= 0 and (semi < 0 or nl < semi) and nl < n and _decl_continues(masked, nl):
                     nl = masked.find("\n", nl + 1)
                 ends = [x for x in (nl, semi) if x >= 0]
-                return -(min(ends) if ends else len(masked)) - 1
+                end = min(ends) if ends else len(masked)
+                # `fun a() = run {` / `= Foo.bar(x) {`: la línea acaba abriendo una lambda
+                # que es el cuerpo; hasta su `}`
+                tail = masked[i:end].rstrip()
+                if tail.endswith("{") and end == nl:
+                    return i + len(tail) - 1
+                return -end - 1
             if no_semi and ch == "\n" and not _decl_continues(masked, i):
                 return -i - 1   # `func c(…) -> Int` de un protocol: sin cuerpo, acaba aquí
         i += 1
