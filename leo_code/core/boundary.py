@@ -32,7 +32,7 @@ _SERVER_ROUTE_LOW = re.compile(
     r"""\.(?:get|post|put|patch|delete|route)\s*\(\s*['"]([^'"]+)['"]""")
 # Llamadas cliente: fetch("/x"), axios.get('/x'), http.post(`/x`), request("/x")
 _CLIENT_CALL = re.compile(
-    r"""(?:fetch|axios|http|request|\$\.(?:ajax|get|post))(?:\.\w+)?\s*\(\s*[`'"]([^`'"]+)[`'"]""",
+    r"""(?:fetch|axios|http|request|\$\.(?:ajax|get|post))(?:\.\w+)?\s*\(\s*[`'"]([^`'"]+)[`'"](\s*\+)?""",
     re.IGNORECASE,
 )
 
@@ -82,7 +82,7 @@ _SERVER_DEF_BEFORE = re.compile(
 # C+D: un literal de ruta como argumento de CUALQUIER llamada es un cliente si casa con una
 # ruta del servidor: los envoltorios (`get<Stats>("/api/stats")` en NEXUS) llaman a fetch
 # por dentro con una variable. Admite `${BASE}/x` y `BASE + "/x"` delante del literal.
-_PATH_LIT = re.compile(r"""[`'"](?:\$\{[^}`]*\})?((?:/|https?://)[^`'"\s]*)[`'"]""")
+_PATH_LIT = re.compile(r"""[`'"](?:\$\{[^}`]*\})?((?:/|https?://)[^`'"\s]*)[`'"](\s*\+)?""")
 _CALL_BEFORE = re.compile(
     r"""[\w$]\s*(?:<[^<>()]*(?:<[^<>()]*>)?[^<>()]*>)?\s*\(\s*(?:[\w.$]+\s*\+\s*)?$""")
 _PATH_HINTS = ("'/", '"/', "`/", "`${", "http")
@@ -99,13 +99,29 @@ def _server_literals(low: str, end: int) -> list[str]:
     return out
 
 
+_CONCAT_TAIL = re.compile(r"""\s*([\w$.\[\]()]+|[`'"][^`'"]*[`'"])\s*(\+)?""")
+
+
+def _concat(m) -> str:
+    """El literal de `m`; `'/api/users/' + id` es `/api/users/*` (antes `/api/users`, que no
+    casaba con `/api/users/{id}`). Solo si después del `+` acaba la expresión: con más piezas
+    (`'/a/' + b + '/c'`) la URL real no es `/a/*`, y con un literal (`+ 'me'`) tampoco."""
+    url = m.group(1)
+    if not (m.group(2) and url.endswith("/")):
+        return url
+    t = _CONCAT_TAIL.match(m.string, m.end())
+    if t is None or t.group(2) or t.group(1)[:1] in "`'\"":
+        return url
+    return url + "*"
+
+
 def _literal_calls(content: str) -> list[str]:
     """Rutas literales pasadas a una llamada que no define una ruta de servidor."""
     out = []
     for m in _PATH_LIT.finditer(content):
         before = content[max(0, m.start() - 120):m.start()]
         if _CALL_BEFORE.search(before) and not _SERVER_DEF_BEFORE.search(before.lower()):
-            out.append(m.group(1))
+            out.append(_concat(m))
     return out
 
 
@@ -165,7 +181,7 @@ def _scan_one(c) -> tuple:
         # low empieza por content.lower() si lower() no cambió longitudes
         aligned = low[:len(content)] if len(low) == len(server_text) else content.lower()
         for m in _hinted_finditer(_CLIENT_CALL, content, aligned, _CLIENT_HINTS):
-            url = m.group(1)
+            url = _concat(m)
             if url.startswith(("/", "http")) or "/" in url:
                 urls.append(_norm(url))
     literal = ("/" in content or "http" in content) and any(h in content for h in _PATH_HINTS)

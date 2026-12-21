@@ -82,3 +82,25 @@ def test_a_route_definition_is_not_a_client_of_another_backend():
     caps = by_id(cap("routes", "app.get('/api/a', listA)", "server.js", "module"),
                  cap("list_a", "def list_a(): ...", "api.py", "endpoint", deco="app.get('/api/a')"))
     assert edges(caps) == []
+
+
+def test_concatenated_id_reaches_a_path_param_route():
+    """`fetch('/api/users/' + id)` pide /api/users/*: antes se quedaba en /api/users."""
+    caps = by_id(cap("getUser", "function getUser(id){ return fetch('/api/users/' + id) }", "a.ts"),
+                 cap("getAll", "function getAll(){ return fetch('/api/users' + q) }", "b.ts"),
+                 cap("user", "def user(id): ...", "api.py", "endpoint", deco="app.get('/api/users/{id}')"))
+    assert edges(caps) == [("getUser", "user")]
+
+
+def test_concatenated_literal_in_a_wrapper_call():
+    caps = by_id(cap("load", "function load(id){ return get<User>('/api/users/' + id) }", "a.ts"),
+                 cap("user", "def user(id): ...", "api.py", "endpoint", deco="app.get('/api/users/{id}')"))
+    assert edges(caps) == [("load", "user")]
+
+
+def test_concat_with_more_pieces_or_a_literal_is_not_a_param():
+    caps = by_id(cap("load", "function load(b){ return fetch('/a/' + b + '/c') }", "a.ts"),
+                 cap("me", "function me(){ return fetch('/api/users/' + 'me') }", "b.ts"),
+                 cap("ax", "def ax(x): ...", "api.py", "endpoint", deco="app.get('/a/{x}')"),
+                 cap("user", "def user(id): ...", "api.py", "endpoint", deco="app.get('/api/users/{id}')"))
+    assert edges(caps) == []

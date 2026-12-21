@@ -76,7 +76,8 @@ def run(repo: str = "."):
         key = (str(Path(c.file_path).resolve()), c.name.split(".")[-1], c.start_line)
         if key not in omap or key[0] in broken:
             continue   # símbolo no comparable (arrow/.d.ts/desalineado) → fuera de alcance
-        leo_map.setdefault(key, set()).update(c.calls or [])
+        # `ruta.*:nombre` (llamada a un import relativo, ver parser_ts._imports): tsc da el nombre
+        leo_map.setdefault(key, set()).update(e.rpartition(":")[2] for e in c.calls or [])
     for key, leo in leo_map.items():
         matched += 1
         orc = omap[key]
