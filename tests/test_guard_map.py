@@ -255,8 +255,9 @@ def test_build_map_sin_copias_da_el_mismo_mapa(motor):
 
 
 def test_hilos_reales_nunca_dos_mapas_a_la_vez_y_ningun_cambio_se_pierde(monkeypatch, tmp_path):
-    """Carrera real: muchos hilos agendan mientras el mapa se construye. Nunca dos builds del
-    mismo repo a la vez, y un agendado durante un build produce otro build después."""
+    """Carrera real y determinista: mientras un mapa se construye (bloqueado hasta que el test
+    lo suelta), 8 hilos agendan. Ni un build en paralelo; y al acabar, exactamente UN build
+    más, que recoge esos cambios (ni cero, que los perdería, ni uno por agendado)."""
     import subprocess
     import threading
     import time
@@ -264,36 +265,43 @@ def test_hilos_reales_nunca_dos_mapas_a_la_vez_y_ningun_cambio_se_pierde(monkeyp
     monkeypatch.setattr(engine, "_guard_maps", {})
     monkeypatch.setattr(engine, "_guard_map_again", set())
     lock, state = threading.Lock(), {"now": 0, "max": 0, "builds": 0}
+    release = threading.Event()
 
     def lento(*a, **k):
         with lock:
             state["now"] += 1
             state["max"] = max(state["max"], state["now"])
             state["builds"] += 1
-        time.sleep(0.05)
+            first = state["builds"] == 1
+        if first:
+            release.wait(10)
         with lock:
             state["now"] -= 1
         return subprocess.CompletedProcess(a, 0, "", "")
     monkeypatch.setattr(subprocess, "run", lento)
     repo = str(tmp_path)
 
-    def martillo():
-        for _ in range(30):
-            engine.schedule_guard_map(repo)
-            time.sleep(0.003)
-    hs = [threading.Thread(target=martillo) for _ in range(8)]
+    def esperar(cond, s=10.0):
+        end = time.monotonic() + s
+        while time.monotonic() < end and not cond():
+            time.sleep(0.005)
+        assert cond()
+
+    engine.schedule_guard_map(repo)
+    esperar(lambda: state["now"] == 1)                 # el primer build está en marcha
+    hs = [threading.Thread(target=lambda: [engine.schedule_guard_map(repo) for _ in range(20)])
+          for _ in range(8)]
     for h in hs:
         h.start()
     for h in hs:
         h.join()
-    engine.schedule_guard_map(repo)            # el último cambio, tras todos los demás
-    t_end = time.monotonic() + 10
-    while time.monotonic() < t_end:            # esperar a que se vacíe la cola
+    assert state["builds"] == 1 and state["max"] == 1  # nada en paralelo mientras tanto
+    release.set()
+
+    def quieto():
         with engine._guard_map_lock:
-            idle = engine._guard_maps.get(repo, (None, None))[1] is None and repo not in engine._guard_map_again
-        if idle and state["now"] == 0:
-            break
-        time.sleep(0.02)
-    assert state["max"] == 1, "dos mapas del mismo repo a la vez"
-    assert state["builds"] >= 2                # hubo agendados durante un build: otro después
-    assert engine._guard_maps[repo][0] is not None
+            return (engine._guard_maps.get(repo, (None, None))[1] is None
+                    and repo not in engine._guard_map_again and state["now"] == 0)
+    esperar(lambda: state["builds"] == 2 and quieto())
+    time.sleep(0.1)
+    assert state["builds"] == 2 and state["max"] == 1  # uno más, que recoge los cambios

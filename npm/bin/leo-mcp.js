@@ -56,23 +56,26 @@ function findPython(env) {
   return null;
 }
 
-// Venvs of other versions pile up (~100 MB each). One that may be in use can't simply be
-// deleted: a session still running it would lose files it imports later. So it is first
-// moved aside, and only deleted a week later, when no session can still be using it.
-const TRASH_AFTER_MS = 7 * 24 * 3600 * 1000;
+// Venvs of other versions pile up (~100 MB each). One may still be in use by a session of
+// that version, and on Linux moving or deleting it breaks that session (lazy imports, child
+// processes from its path). So it is only marked as stale, and deleted once the mark is a
+// week old; running that version again removes the mark. Half-built venvs are left alone.
+const STALE_AFTER_MS = 7 * 24 * 3600 * 1000;
+const MARK = ".leo-stale-since";
 
 function pruneVenvs(dir, keep, now = Date.now()) {
   let names;
   try { names = fs.readdirSync(dir); } catch { return; }
   for (const name of names) {
-    const p = path.join(dir, name);
-    const old = /^trash-venv-.*-(\d+)$/.exec(name);
+    if (!/^venv-/.test(name) || name === keep) continue;
+    const venv = path.join(dir, name);
+    const mark = path.join(venv, MARK);
     try {
-      if (old) {
-        if (now - Number(old[1]) > TRASH_AFTER_MS) fs.rmSync(p, { recursive: true, force: true });
-      } else if (/^venv-/.test(name) && name !== keep) {
-        fs.renameSync(p, path.join(dir, `trash-${name}-${now}`));
-      }
+      const bin = path.join(venv, isWin ? "Scripts" : "bin", isWin ? "leo-mcp.exe" : "leo-mcp");
+      if (!fs.existsSync(bin)) continue;            // being installed right now, or broken
+      if (!fs.existsSync(mark)) { fs.writeFileSync(mark, String(now)); continue; }
+      const since = Number(fs.readFileSync(mark, "utf8")) || now;
+      if (now - since > STALE_AFTER_MS) fs.rmSync(venv, { recursive: true, force: true });
     } catch { /* in use or no permission: next time */ }
   }
 }
@@ -83,7 +86,10 @@ function venvCommand(from, env) {
   if (!py) return null;
   const venv = path.join(cacheDir(env), `venv-${VERSION}`);
   const bin = path.join(venv, isWin ? "Scripts" : "bin", isWin ? "leo-mcp.exe" : "leo-mcp");
-  if (fs.existsSync(bin)) return bin;
+  if (fs.existsSync(bin)) {
+    try { fs.rmSync(path.join(venv, MARK), { force: true }); } catch { /* read-only */ }
+    return bin;
+  }
   const vpy = path.join(venv, isWin ? "Scripts" : "bin", isWin ? "python.exe" : "python");
   const run = (cmd, args) => spawnSync(cmd, args, { stdio: ["ignore", 2, 2], env }).status === 0;
   log(`first run: installing ${from} into ${venv} (one time)...`);

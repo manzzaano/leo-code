@@ -81,7 +81,11 @@ _BEHAVIOUR = ("LEO_SEMANTIC", "LEO_MAX_FILE_KB", "LEO_MAX_WALK_FILES", "LEO_QDRA
 
 
 def _settings() -> str:
-    return "\0".join(f"{k}={os.environ[k]}" for k in _BEHAVIOUR if k in os.environ)
+    # una ruta relativa es relativa al cwd de cada sesión: absoluta, para no juntar distintas
+    v = {k: os.environ[k] for k in _BEHAVIOUR if k in os.environ}
+    if v.get("LEO_QDRANT_PATH"):
+        v["LEO_QDRANT_PATH"] = os.path.abspath(v["LEO_QDRANT_PATH"])
+    return "\0".join(f"{k}={x}" for k, x in v.items())
 
 
 def _tag(repo: str) -> str:

@@ -471,7 +471,10 @@ def _child_env() -> dict:
     import leo_code
     root = os.path.dirname(os.path.dirname(os.path.abspath(leo_code.__file__)))
     old = os.environ.get("PYTHONPATH")
-    return {**os.environ, "PYTHONPATH": root + (os.pathsep + old if old else "")}
+    env = {**os.environ, "PYTHONPATH": root + (os.pathsep + old if old else "")}
+    if env.get("LEO_QDRANT_PATH"):   # el hijo puede arrancar en otra carpeta
+        env["LEO_QDRANT_PATH"] = os.path.abspath(env["LEO_QDRANT_PATH"])
+    return env
 
 
 class _Worker:
