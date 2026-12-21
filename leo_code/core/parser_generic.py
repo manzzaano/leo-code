@@ -86,35 +86,54 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "include": r'#include\s+[<"](.+?)[>"]',
     },
     "csharp": {
-        "method": r"(?:public|private|protected|internal)\s+(?:static\s+)?(?:async\s+)?\w+(?:<[^>]+>)?\s+(\w+)\s*\((.*?)\)",
-        "class": r"(?:public\s+)?class\s+(\w+)",
+        "method": (r"(?:(?:public|private|protected|internal|static|async|override|virtual|abstract|sealed"
+                   r"|readonly|partial|extern|new|unsafe)\s+)+"
+                   r"(?!(?:class|struct|interface|record|enum|delegate|event|namespace)\b)"
+                   r"[\w.]+(?:" + _JG + r")?(?:\[[,\s]*\])*\??\s+(\w+)\s*(?:" + _JG + r")?\s*\(" + _JPARAMS + r"\)"),
+        # sin modificador (privado por defecto): `void Foo() {` / `int X() => 1;`
+        "pkg_method": (r"^[ \t]*(?:\[[^\]\n]*\][ \t]*)*"
+                       r"(?!(?:return|new|else|throw|case|yield|await|using|var|class|struct|interface|record"
+                       r"|enum|namespace|delegate|event)\b)"
+                       r"[A-Za-z_][\w.]*(?:" + _JG + r")?(?:\[[,\s]*\])*\??[ \t]+(\w+)\s*(?:" + _JG + r")?\s*\("
+                       + _JPARAMS + r"\)(?=\s*(?:where\b[^{;]*)?(?:\{|=>))"),
+        "class": r"\b(?:class|struct|interface|enum|record(?:[ \t]+(?:class|struct))?)[ \t]+(\w+)",
         "using": r"using\s+([^;]+);",
     },
     "php": {
-        "function": r"function\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)",
+        "function": r"function\s+&?(\w+)\s*\(" + _JPARAMS + r"\)",
+        # `new class(...)` / `new class extends X` es anónima; `Foo::class` no lleva espacio
+        "class": r"(?<!new )\b(?:class|trait|interface|enum)[ \t]+(?!extends\b|implements\b)(\w+)",
         "import": r"(?:require(?:_once)?|include(?:_once)?|use)\s+['\x22](.+?)['\x22]",
     },
     "swift": {
-        "function": r"func\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)(?:\s*:\s*\w+)?",
+        "function": r"func\s+(\w+)\s*(?:<[^>\n]*>)?\s*\(" + _JPARAMS + r"\)",
+        "class": r"\b(?:class|actor|protocol|enum)[ \t]+(\w+)",
         "struct": r"struct\s+(\w+)(?:\s*:\s*\w+)?",
+        # `extension Foo` agrupa métodos de Foo: dueño para `Foo.bar`
+        "extension": r"^[ \t]*(?:(?:public|internal|private|fileprivate)[ \t]+)?extension[ \t]+(?:\w+\.)*(\w+)",
         "import": r"import\s+(\w+)",
     },
     "kotlin": {
-        "function": r"fun\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)",
+        # `fun <T> f(`, `fun String.ext(`, `fun List<X>.f(`; parámetros en varias líneas
+        "function": (r"\bfun\s+(?:<[^>\n]*>\s*)?(?:[\w.]+(?:" + _JG + r")?\??\.)?(\w+)\s*\("
+                     + _JPARAMS + r"\)"),
+        "class": r"\b(?:class|interface|object)[ \t]+(\w+)",
         "import": r"import\s+([\w.]+)",
     },
     "scala": {
-        "function": r"def\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)",
+        "function": r"def\s+(\w+)\s*(?:\[[^\]\n]*\])?\s*\(" + _JPARAMS + r"\)",
+        "class": r"\b(?:class|trait)[ \t]+(\w+)",
         "object": r"object\s+(\w+)",
         "import": r"import\s+([\w.]+)",
     },
     "dart": {
-        "function": r"(?:Future<\w+>|void|String|int|bool|Widget)\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)",
+        # cualquier tipo de retorno (`List<int> f(`, `Future<void> g() async`), getters y
+        # constructores con nombre; solo con cuerpo (`{` o `=>`): una llamada acaba en `;`
+        "function": (r"^[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+)*(?:(?:static|external|factory|abstract)\s+)*"
+                     r"(?:(?!(?:return|new|else|throw|await|yield|if|for|while|switch|catch|assert|case)\b)"
+                     r"[\w.]+(?:" + _JG + r")?\??[ \t]+)?(?:[gs]et[ \t]+)?(\w+(?:\.\w+)?)\s*(?:" + _JG + r")?\s*\("
+                     + _JPARAMS + r"\)\s*(?:async\*?|sync\*)?\s*(?:\{|=>)"),
+        "class": r"\b(?:class|mixin|enum|extension)[ \t]+(\w+)",
         "import": r"import\s+['\x22](.+?)['\x22]",
     },
     "lua": {
@@ -355,6 +374,7 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
         "class": "class", "struct": "class", "interface": "class",
         "enum": "class", "impl": "class", "trait": "class", "module": "class", "type": "class",
         "mod": "class", "record": "class", "table": "class", "view": "class",
+        "extension": "class",
         "import": "module", "require": "module", "use": "module",
         "import_block": "module", "include": "module", "using": "module",
     }
