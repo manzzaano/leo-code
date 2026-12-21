@@ -64,3 +64,27 @@ def test_oracle_refuses_vacuous_pass(tmp_path):
     from benchmark.oracle import run
     p, r, n = run(str(tmp_path))      # dir sin .py → 0 símbolos
     assert (p, r, n) == (0.0, 0.0, 0)  # fallo explícito, no un 1.0 vacuo
+
+
+def test_python_class_is_cited_only_for_its_own_body_calls():
+    from leo_code.core.graphquery import GraphQuery
+    src = ("def helper():\n    return 1\n\ndef deco(f):\n    return f\n\n"
+           "class A:\n    X = helper()\n    def m(self):\n        self._rel()\n        return helper()\n"
+           "    @deco\n    def n(self):\n        return 2\n\n"
+           "class B:\n    def _rel(self):\n        return 3\n")
+    caps = extract_from_python(src, "x.py")
+    gq = GraphQuery({c.id: c for c in caps})
+    by = {c.name: c for c in caps}
+    who = lambda name: sorted(x.name for x in gq.callers_of_def(by[name]))
+    assert who("helper") == ["A", "m"]      # A por `X = helper()`, no por m
+    assert "A" not in who("_rel")           # la clase A ya no cae en B._rel por su método m
+    assert {"helper", "_rel"} <= set(by["A"].calls)   # la búsqueda sigue viéndolas todas
+
+
+def test_impact_reaches_who_constructs_the_class():
+    from leo_code.core.graphquery import GraphQuery
+    src = ("def targetf():\n    pass\n\nclass A:\n    def __init__(self):\n        targetf()\n\n"
+           "def user():\n    A()\n\ndef user2():\n    A()\n")
+    caps = extract_from_python(src, "x.py")
+    gq = GraphQuery({c.id: c for c in caps})
+    assert [c.name for c in gq.impact("targetf").cites] == ["__init__", "A", "user", "user2"]

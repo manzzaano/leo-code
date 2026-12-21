@@ -4,6 +4,7 @@ Soporta Python vía ast.parse() y tree-sitter para multi-lenguaje.
 """
 
 import ast
+from collections import deque
 import bisect
 import hashlib
 import re
@@ -118,6 +119,25 @@ def _segment(lines: list[str], node) -> str:
         return lines[first].encode()[node.col_offset:node.end_col_offset].decode()
     return "".join([lines[first].encode()[node.col_offset:].decode(), *lines[first + 1:last],
                     lines[last].encode()[:node.end_col_offset].decode()])
+
+
+def _own_forms(node: ast.ClassDef) -> list[list[str]]:
+    """Formas de llamada del cuerpo de la clase fuera de sus métodos (que son cápsulas
+    propias). GraphQuery cita la clase como llamadora solo por estas: con todas, la clase
+    salía como llamadora de todo (40 % de las citas de who_calls en leo-code) y sus
+    `self.x()`, sin clase con la que resolverse, caían en otras clases. `calls` sigue
+    teniéndolas todas: la búsqueda (get_context) cuenta con ellas."""
+    skip = {id(m) for m in _scope_nodes(node) if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    forms: dict = {}
+    todo = deque([node])
+    while todo:
+        n = todo.popleft()
+        if isinstance(n, ast.Call):
+            form = call_form(n.func)
+            if form:
+                forms[form] = None
+        todo.extend(c for c in ast.iter_child_nodes(n) if id(c) not in skip)
+    return [list(f) for f in forms]
 
 
 def _node_calls(node) -> list[str]:
@@ -568,6 +588,7 @@ def extract_from_python(content: str, file_path: str) -> list[Capsule]:
                 "lineas": lines,
                 "module": module_name,
                 **_resolution_props(node),
+                "own_forms": _own_forms(node),
             }
             if decorators:
                 props["decorators"] = ", ".join(decorators)
