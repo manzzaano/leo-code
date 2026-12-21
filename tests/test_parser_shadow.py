@@ -20,6 +20,8 @@ def _sh(src: str) -> list[str]:
     ("def f():\n    [y for y in z]\n    y()", []),                     # variable de comprensión
     ("def f():\n    g = lambda x: x()\n    x()", ["x"]),               # la lambda la llama: unión
     ("def f():\n    def h(a):\n        a.go()\n    a.go()", ["a"]),    # receptor dentro de la anidada
+    ("def f(z):\n    [(y := g(i)) for i in z]\n    y()", ["y"]),        # := en comprensión liga fuera
+    ("def f():\n    g = lambda a=(x := h()): 1\n    x()", ["x"]),       # := en un default, también
 ])
 def test_ambitos(src, esperado):
     assert _sh(src) == esperado
@@ -36,3 +38,12 @@ def test_get_context_mismo_orden_con_cualquier_semilla_de_hash():
     outs = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in "1234"}
     assert len(outs) == 1 and "File Path" in outs.pop()
+
+
+def test_content_bytes_no_se_toma_por_comprimido():
+    from leo_code.core.parser import Capsule, has_content
+    c = Capsule(id="a", type="function", name="f", file_path="a.py", start_line=1, end_line=1,
+                language="python", signature="f", content=b"x" * 300)
+    assert c.content == b"x" * 300 and has_content(c)
+    c.content = "y" * 300
+    assert c.content == "y" * 300 and has_content(c)

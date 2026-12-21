@@ -24,7 +24,7 @@ from itertools import groupby
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
-from leo_code.core.parser import call_form
+from leo_code.core.parser import call_form, has_content
 
 
 @dataclass(frozen=True)
@@ -270,7 +270,7 @@ class _PyScope:
             props = c.properties or {}
             if "bind" in props:
                 self.binds[f][props["bind"][0]] = props["bind"]
-            elif c.type not in _NOT_DEFS and c.content:
+            elif c.type not in _NOT_DEFS and has_content(c):
                 if "class" in props:
                     table = self.stubs if props.get("typing_only") else self.methods
                     mk = f"{f}\0{props['class']}\0{c.name}"
@@ -939,7 +939,7 @@ class GraphQuery:
         if sig.startswith(("from ", "import ")):
             return False
         return c.type in ("function", "class", "method", "model", "endpoint",
-                          "component", "route", "async_function") and bool(c.content)
+                          "component", "route", "async_function") and has_content(c)
 
     def _resolve(self, name: str) -> list:
         """Cápsulas cuyo nombre (cualificado o base) coincide. Prioriza las

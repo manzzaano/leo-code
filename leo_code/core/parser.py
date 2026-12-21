@@ -69,15 +69,26 @@ class Capsule:
 _CZ_MIN = 256
 
 
+class _Z(bytes):
+    """Texto comprimido; un `bytes` que llegue como content se guarda tal cual."""
+    __slots__ = ()
+
+
 def _content_get(self) -> str:
     v = self._cz
-    return zlib.decompress(v).decode("utf-8", "surrogatepass") if type(v) is bytes else v
+    return zlib.decompress(v).decode("utf-8", "surrogatepass") if type(v) is _Z else v
 
 
 def _content_set(self, v) -> None:
     if type(v) is str and len(v) >= _CZ_MIN:
-        v = zlib.compress(v.encode("utf-8", "surrogatepass"), 1)
+        v = _Z(zlib.compress(v.encode("utf-8", "surrogatepass"), 1))
     self._cz = v
+
+
+def has_content(c) -> bool:
+    """`bool(c.content)` sin descomprimir: en bucles sobre todo el índice."""
+    v = getattr(c, "_cz", None)
+    return bool(c.content if v is None else v)
 
 
 Capsule.content = property(_content_get, _content_set)
@@ -246,6 +257,9 @@ def _shadowed(fn, forms) -> list[str]:
         if isinstance(n, _SCOPES):
             if isinstance(n, _DEFS) and n.name in used:
                 out.add(n.name)                  # el nombre de una def anidada es de `fn`
+            # `:=` dentro de una comprensión o de un default liga en el ámbito de fuera
+            out.update(w.target.id for w in ast.walk(n)
+                       if isinstance(w, ast.NamedExpr) and w.target.id in used)
             inner = _uses(n) & used
             if inner:
                 out.update(x for m in ast.walk(n) if (x := _bound(m)) in inner)

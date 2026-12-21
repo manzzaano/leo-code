@@ -39,6 +39,7 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
         "edad_minima", "edad_maxima", "penalizacion", "penalizacion_max",
         "servicios", "categoria", "segmento", "permanencia",
     )
+    target_set = frozenset(target_keys)
 
     for node in nodes:
         name = node.get("name", node.get("id", "?"))
@@ -71,7 +72,7 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
 
         # Any remaining props in properties dict
         for k, v in props_source.items():
-            if v and k not in local_skip and k not in target_keys:
+            if v and k not in local_skip and k not in target_set:
                 v_str = str(v).replace("\n", " ").strip()
                 if len(v_str) > 120:
                     v_str = v_str[:117] + "..."
