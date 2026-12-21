@@ -310,7 +310,8 @@ def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, maske
                             end = off(m.end_line + 1)
                         # desde el principio de la línea si antes del nombre solo hay la
                         # cabecera (`int Function(int) f(`: `Function(` no es una llamada de la clase)
-                        head = re.sub(r"\bFunction\s*(?:<[^>\n]*>)?\s*\([^()\n]*\)", "", text[a:a + hit.start()])
+                        head = re.sub(r"\bFunction\s*(?:<[^>\n]*>)?\s*\([^()\n]*\)|@[\w.:]+(?:\s*\([^()\n]*\))?",
+                                      "", text[a:a + hit.start()])   # y las anotaciones
                         # `val x = reg(object : R { fun m() {…} })`: la cabecera tiene `=`/`(`,
                         # y `reg(` sí es de la clase
                         span = (a if not re.search(r"[;{}(=]", head) else a + hit.start(), end)
@@ -610,7 +611,7 @@ def _header_has_eq(masked: str, pos: int, i: int) -> bool:
         elif ch in ")]":
             d = max(0, d - 1)
         elif (ch == "=" and d == 0 and masked[k + 1:k + 2] not in ("=", ">")
-              and masked[k - 1:k] not in ("=", "!", "<", ">")):
+              and masked[k - 1:k] not in ("=", "!", "<")):   # `List<Int>= x` sí cuenta
             return True
     return False
 

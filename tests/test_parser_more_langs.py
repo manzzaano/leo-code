@@ -211,3 +211,13 @@ def test_multiline_interpolation():
         _mask('"${' + "x\n" * 100000, lang)
         _mask('"${(\n' * 30000, lang)
     assert time.perf_counter() - t < 5
+
+
+def test_review_45a458f_generic_eq_and_annotations():
+    from leo_code.core.parser_generic import extract_generic
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    k = spans("class C {\n fun f(): List<Int>= if (c) {\n aone()\n } else {\n bone()\n }\n fun g(){cone()}\n}\n", "kotlin")
+    assert k["f"] == (2, 6, ["aone", "bone"]) and k["C"][2] == []
+    k = spans('class C {\n @get:jvmName("xx") fun m() { aone() }\n}\n', "kotlin")
+    assert k["C"][2] == [] and k["m"][2] == ["aone"]
