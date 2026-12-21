@@ -23,3 +23,16 @@ def _sh(src: str) -> list[str]:
 ])
 def test_ambitos(src, esperado):
     assert _sh(src) == esperado
+
+
+def test_get_context_mismo_orden_con_cualquier_semilla_de_hash():
+    """El orden de los campos de cada símbolo no puede depender de PYTHONHASHSEED."""
+    import os
+    import subprocess
+    import sys
+    code = ("from leo_code.core.context import serialize_context as s;"
+            "print(s([{'id':'a','name':'f','type':'function','properties':{'file_path':'a.py',"
+            "'docstring':'d','parametros':'x','calls':'g','imports':'os','lineas':'1-2'}}]))")
+    outs = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                           env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in "1234"}
+    assert len(outs) == 1 and "File Path" in outs.pop()
