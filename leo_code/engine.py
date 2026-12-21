@@ -925,6 +925,8 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     specific_match.sort(
         key=lambda c: (
             -_dir_priority(c),
+            # `Options.add_field` con options.py nombrado por la palabra: ese método primero
+            0 if dotted and _dotted_rank(c) == 0 else 1,
             # El símbolo nombrado explícitamente lidera, AUNQUE sea método: si no,
             # la clase contenedora se come el slot de cuerpo y el símbolo
             # preguntado desaparece del contexto (recall = precisión perdida).
@@ -947,6 +949,9 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     named = named[:5]   # named sale de loose_match: nunca está en specific_match
     written = [c for c in named if _written_identifier(c.name.split(".")[-1], query)]
     exact = written + specific_match[:20] + [c for c in named if c not in written]
+    if dotted:   # `Options.add_field`: ese método delante aunque venga del archivo nombrado
+        hit = [c for c in exact if _dotted_rank(c) == 0][:1]
+        exact = hit + [c for c in exact if c not in hit]
     exact_ids = {c.id for c in exact}
     loose_match = [c for c in loose_match if c.id not in exact_ids][:15]
     # Directorio nombrado: sus símbolos entran como canal propio (los que comparten palabras con
