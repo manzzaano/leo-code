@@ -951,39 +951,42 @@ def _find_block_end_sql(lines: list[str], start: int, total: int) -> int:
 
 def _find_calls_in_block(content: str, language: str) -> list[str]:
     call_patterns = {
-        "javascript": r"(\w+)\s*\(",
-        "typescript": r"(\w+)\s*\(",
-        "go": r"(\w+)\s*\(",
-        "rust": r"(\w+)\s*\(",   # `println!(` no casa (el `!`): las macros no son llamadas
-        "java": r"(\w+)\s*\(|::(\w+)",   # `Foo::bar` también usa bar
+        "javascript": r"(?<!\w)(\w+)\s*\(",
+        "typescript": r"(?<!\w)(\w+)\s*\(",
+        "go": r"(?<!\w)(\w+)\s*\(",
+        "rust": r"(?<!\w)(\w+)\s*\(",   # `println!(` no casa (el `!`): las macros no son llamadas
+        "java": r"(?<!\w)(\w+)\s*\(|::(\w+)",   # `Foo::bar` también usa bar
         # `x.metodo`, `metodo(` y `metodo arg` al empezar la sentencia (Ruby llama sin paréntesis)
         "ruby": r"(?m)\.(\w+[?!]?)|(\w+[?!]?)\(|^[ \t]*(\w+[?!]?)(?:[ \t]+(?=[\w\x22':@\[])(?!(?:if|unless|while|until|and|or|rescue|then|do)\b)|[ \t]*$)",
-        "c": r"(\w+)\s*\(",
-        "cpp": r"(\w+)\s*\(",
-        "csharp": r"(\w+)\s*\(",
-        "php": r"(\w+)\s*\(",
+        "c": r"(?<!\w)(\w+)\s*\(",
+        "cpp": r"(?<!\w)(\w+)\s*\(",
+        "csharp": r"(?<!\w)(\w+)\s*\(",
+        "php": r"(?<!\w)(\w+)\s*\(",
         # lambda final sin paréntesis: `lock.withLock { … }`, `test { … }` (okhttp: withLock
         # salía sin llamadores). Solo nombres en minúscula (`: Tipo {` no es llamada); en
-        # Swift, solo como sentencia (`q.async {`) o tras `=`: `if x == nil {` no lleva paréntesis
+        # Swift, solo como sentencia (`q.async {`, `.response {`): `if x == nil {` no lleva paréntesis
         # (la sentencia, en un lookahead: sin consumir `a.request(x).validate {` se ve request)
-        "swift": (r"(\w+)\s*\(|\n(?=[ \t]*(?!(?:if|guard|switch|for|while|case|else|return|let|var|repeat|"
-                  r"defer|do|catch|try|await|throw)\b)(?:[\w?!]+(?:\([^()\n]*\))?\.)*([a-z]\w*)[ \t]*\{)"
-                  r"|(?<![=!<>])=[ \t]*([a-z]\w*)[ \t]*\{"),
-        "kotlin": r"(\w+)\s*\(|::(\w+)|\b([a-z]\w*)[ \t]*\{",
-        "scala": r"(\w+)\s*\(|\b([a-z]\w*)[ \t]*\{",
-        "dart": r"(\w+)\s*\(",
-        "lua": r"(\w+)\s*\(",
-        "r": r"(\w+)\s*\(",
-        "elixir": r"(\w+[?!]?)\s*\(",   # `valid?(`, `push!(`
+        "swift": (r"(?<!\w)(\w+)\s*\(|\n(?=[ \t]*(?!(?:if|guard|switch|for|while|case|else|return|let|var|repeat|"
+                  r"defer|do|catch|try|await|throw)\b)\.?(?:[\w?!]+(?:\([^()\n]*\))?\.)*([a-z]\w*)[ \t]*\{)"
+                  # `let x = m.withLock {` (no `if let x = y {`: ahí y no es una llamada)
+                  r"|\n(?=[ \t]*(?:let|var)[ \t]+\w+(?:[ \t]*:[^=\n]*)?[ \t]*=[ \t]*\$?"
+                  r"(?:[\w?!]+(?:\([^()\n]*\))?\.)*([a-z]\w*)[ \t]*\{)"),
+        # (`class X : S by delegate {`, `extends B with mixin {` no son llamadas)
+        "kotlin": r"(?<!\w)(\w+)\s*\(|::(\w+)|(?<!\bby (?!lazy\b))(?<!\bwith )\b([a-z]\w*)[ \t]*\{",
+        "scala": r"(?<!\w)(\w+)\s*\(|(?<!\bwith )(?<!\bnew )\b([a-z]\w*)[ \t]*\{",
+        "dart": r"(?<!\w)(\w+)\s*\(",
+        "lua": r"(?<!\w)(\w+)\s*\(",
+        "r": r"(?<!\w)(\w+)\s*\(",
+        "elixir": r"(?<!\w)(\w+[?!]?)\s*\(",   # `valid?(`, `push!(`
         "haskell": r"(\w+)\s",
-        "perl": r"(\w+)\s*\(",
-        "julia": r"(\w+!?)\s*\(",
+        "perl": r"(?<!\w)(\w+)\s*\(",
+        "julia": r"(?<!\w)(\w+!?)\s*\(",
         "objectivec": r"\[\w+\s+(\w+)",
         # la orden de cada sentencia (antes cualquier palabra seguida de espacio)
         "shell": r"(?m)(?:^|[;&|({`]|\$\()[ \t]*([A-Za-z_][\w-]*)",
         "sql": r"\bEXEC(?:UTE)?\s+(\w+)|\bCALL\s+(\w+)",
     }
-    pattern = call_patterns.get(language, r"(\w+)\s*\(")
+    pattern = call_patterns.get(language, r"(?<!\w)(\w+)\s*\(")
     stopwords = {"if", "for", "while", "switch", "return", "new", "throw", "catch",
                  "else", "case", "default", "import", "require", "print", "fmt", "log",
                  "super", "this", "self", "sizeof", "typeof", "void", "println"}
@@ -994,7 +997,12 @@ def _find_calls_in_block(content: str, language: str) -> list[str]:
         brace_kw = {"try", "finally", "init", "object", "get", "set", "do", "constructor",
                       "companion", "when", "where", "yield", "defer", "repeat", "deinit",
                       "willSet", "didSet", "class", "interface", "enum", "struct", "extension",
-                      "protocol", "trait", "package", "then", "in", "var", "val", "let", "lazy"}
+                      "protocol", "trait", "package", "then", "in", "var", "val", "with"}
+        if language == "swift":   # en Kotlin `x.let {` y `by lazy {` sí son llamadas
+            brace_kw |= {"let", "lazy", "true", "false", "nil"}
+        stopwords.add("class")    # `Foo::class`
+    if language == "java":
+        stopwords.add("class")
     if language == "rust":   # constructores de enum, no funciones
         stopwords |= {"Some", "Ok", "Err", "Box"}
     if language == "ruby":

@@ -289,3 +289,20 @@ def test_trailing_lambda_and_method_reference_calls():
     jv = "class A {\n  void m() {\n    list.forEach(this::onEvent);\n    Foo::new;\n  }\n}\n"
     by = {c.name: sorted(c.calls) for c in extract_generic(jv, "A.java", "java")}
     assert by["m"] == ["forEach", "onEvent"]
+
+
+def test_brace_call_false_positives_and_long_identifiers():
+    import time
+    from leo_code.core.parser_generic import extract_generic
+    kt = ("class X : Sink by delegate {\n  fun f() {\n    val s = Foo::class.java\n    x?.let { go() }\n"
+          "    val a by lazy { mk() }\n  }\n}\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(kt, "a.kt", "kotlin")}
+    assert by == {"f": ["go", "lazy", "let", "mk"], "X": []}
+    sw = ("func f() {\n  if let value = newValue { aa() }\n  var loading = false { didSet { bb() } }\n"
+          "  session\n    .response { r in }\n}\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(sw, "a.swift", "swift")}
+    assert by["f"] == ["aa", "bb", "response"]
+    t = time.perf_counter()
+    for lang in ("kotlin", "swift", "java", "go"):
+        extract_generic("fun f() {\n  " + "a" * 100000 + "\n}\n", "a", lang)
+    assert time.perf_counter() - t < 2   # `(\w+)\s*\(` volvía a empezar en cada letra: 60 s
