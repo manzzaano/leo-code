@@ -1090,7 +1090,7 @@ EXT_LANG = {
     ".go": "go",
     ".rs": "rust",
     ".java": "java",
-    ".rb": "ruby",
+    ".rb": "ruby", ".rake": "ruby", ".gemspec": "ruby", ".ru": "ruby",
     ".c": "c", ".h": "c",
     ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".hxx": "cpp",
     ".cs": "csharp",
@@ -1126,7 +1126,9 @@ LANGUAGES = sorted(set(EXT_LANG.values()))
 def detect_language(file_path: str) -> str:
     suffix = Path(file_path).suffix.lower()
     name = Path(file_path).name.lower()
-    if name in ("dockerfile", "makefile", "gemfile", "rakefile", "cmakelists.txt"):
+    if name in ("gemfile", "rakefile", "guardfile", "podfile", "vagrantfile"):
+        return "ruby"
+    if name in ("dockerfile", "makefile", "cmakelists.txt"):
         return "text"
     return EXT_LANG.get(suffix, "text")
 
