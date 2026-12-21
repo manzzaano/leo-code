@@ -70,18 +70,18 @@ def _norm(repo: str) -> str:
     return os.path.normcase(os.path.abspath(repo))
 
 
-# Ajustes LEO_* que no cambian lo que responde el proceso del repo (son del servidor de la
-# sesión o de los hooks). Cualquier otro (LEO_SEMANTIC, LEO_MAX_FILE_KB...) entra en la
-# dirección: dos sesiones con ajustes distintos no comparten proceso, y no gana la primera.
-_SESSION_ONLY = frozenset({
-    "LEO_REPO", "LEO_WORKER", "LEO_LOG_LEVEL", "LEO_UPDATE_CHECK", "LEO_SESSION_HINT",
-    "LEO_GUARD_HOOK", "LEO_INDEX_HOOK", "LEO_MCP_FROM", "LEO_CALL_TIMEOUT_S", "LEO_CACHE_DIR",
-})
+# Ajustes LEO_* que cambian lo que responde el proceso del repo: entran en la dirección, así
+# dos sesiones con ajustes distintos no comparten proceso (antes ganaba la primera). Lista
+# CERRADA: la dirección la ven otros usuarios del equipo, y un ajuste con credenciales
+# (LEO_REDIS_URL) se podría adivinar por fuerza bruta a partir de su hash.
+_BEHAVIOUR = ("LEO_SEMANTIC", "LEO_MAX_FILE_KB", "LEO_MAX_WALK_FILES", "LEO_QDRANT_PATH",
+              "LEO_WATCH", "LEO_FAST_START", "LEO_EFFORT", "LEO_VERBOSITY",
+              "LEO_BASELINE_TOKENS", "LEO_CACHE_TTL", "LEO_GUARD_MAX_INDEX_MB",
+              "LEO_GUARD_MAP_EVERY_S", "LEO_GUARD_DEADLINE_S")
 
 
 def _settings() -> str:
-    return "\0".join(f"{k}={v}" for k, v in sorted(os.environ.items())
-                     if k.startswith("LEO_") and k not in _SESSION_ONLY)
+    return "\0".join(f"{k}={os.environ[k]}" for k in _BEHAVIOUR if k in os.environ)
 
 
 def _tag(repo: str) -> str:

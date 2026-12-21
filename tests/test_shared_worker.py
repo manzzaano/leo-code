@@ -153,6 +153,7 @@ def test_ajustes_distintos_no_comparten_proceso(monkeypatch, tmp_path):
     base = shared._tag(repo)
     monkeypatch.setenv("LEO_LOG_LEVEL", "DEBUG")      # de la sesión: mismo proceso
     monkeypatch.setenv("LEO_REPO", "/otro")
+    monkeypatch.setenv("LEO_REDIS_URL", "redis://u:secreto@h")   # credenciales: nunca
     assert shared._tag(repo) == base
     monkeypatch.setenv("LEO_SEMANTIC", "1")           # cambia las respuestas: otro proceso
     assert shared._tag(repo) != base
