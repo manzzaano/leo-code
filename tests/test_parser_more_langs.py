@@ -167,3 +167,19 @@ def test_expression_bodies_one_line_blocks_and_tails():
     assert k["b"] == (1, 1, ["listOf", "other"])
     s = spans("object O {\n  def f = try { aone() }\n  finally { bone() }\n  def z = zone()\n}\n", "scala")
     assert s["f"] == (2, 3, ["aone", "bone"]) and s["O"][2] == []
+
+
+def test_scala_operator_and_backtick_defs():
+    from leo_code.core.parser_generic import extract_generic
+    src = ("class V {\n  def +(o: V): V = add(o)\n  def ==(o: Any): Boolean = same(o)\n"
+           "  def `type`: String = kind()\n  def unary_- : V = neg()\n  def name_=(n: String) = setName(n)\n}\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(src, "a", "scala")}
+    assert by == {"+": ["add"], "==": ["same"], "type": ["kind"], "unary_-": ["neg"], "name_=": ["setName"], "V": []}
+
+
+def test_dart_function_typed_returns():
+    from leo_code.core.parser_generic import extract_generic
+    src = ("class A {\n  int Function(int) adder(int n) {\n    return makeAdder(n);\n  }\n"
+           "  void Function()? cb(String s) => pick(s);\n}\n")
+    by = {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", "dart")}
+    assert by == {"adder": (2, 4, ["makeAdder"]), "cb": (5, 5, ["pick"]), "A": (1, 6, [])}

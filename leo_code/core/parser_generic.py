@@ -134,7 +134,8 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
     "scala": {
         # también sin paréntesis: `def size = {`, `def name: String = …`, `override def
         # toString = …` (antes no eran cápsulas y su cuerpo iba a la clase)
-        "function": r"\bdef\s+(\w+)\s*(?:" + _SG + r")?\s*(?:\(" + _JPARAMS + r"\)|(?=[:=]|\{|\n))",
+        # operadores (`def +(x)`, `def ==(o)`) y nombres entre backticks (`def \`type\``)
+        "function": r"\bdef\s+(\w+_[!#%&*+\-/<=>?@\\^|~:]+|\w+|`[^`\n]+`|[!#%&*+\-/<=>?@\\^|~:]+)\s*(?:" + _SG + r")?\s*(?:\(" + _JPARAMS + r"\)|(?=[:=]|\{|\n))",
         "class": r"\b(?:class|trait)[ \t]+" + _NOTNAME + r"(\w+)",
         "object": r"object\s+(\w+)",
         "import": r"import\s+([\w.]+)",
@@ -144,7 +145,8 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         # constructores con nombre; solo con cuerpo (`{` o `=>`): una llamada acaba en `;`
         "function": (r"^[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+)*(?:(?:static|external|factory|abstract)\s+)*"
                      r"(?:(?!(?:return|new|else|throw|await|yield|if|for|while|switch|catch|assert|case)\b)"
-                     r"[\w.$]+(?:" + _JG + r")?\??[ \t]+)?(?:set[ \t]+)?(\w+(?:\.\w+)?)\s*(?:" + _JG + r")?\s*\("
+                     # tipo función de retorno: `int Function(int) f(`, `void Function()? g(`
+                     r"[\w.$]+(?:" + _JG + r")?\??(?:[ \t]+Function[ \t]*(?:" + _JG + r")?\([^()\n]*\)\??)?[ \t]+)?(?:set[ \t]+)?(\w+(?:\.\w+)?)\s*(?:" + _JG + r")?\s*\("
                      + _JPARAMS + r"\)\s*(?:async\*?|sync\*)?\s*(?:\{|=>)"),
         # `abstract mixin class X`, `extension type Foo._(…)`; `extension on String` no tiene nombre
         "class": (r"\b(?:(?:mixin[ \t]+)?class|mixin|enum|extension(?:[ \t]+type)?)[ \t]+"
@@ -306,7 +308,10 @@ def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, maske
                         end = pairs.get(o, o) + 1
                         if end < off(m.end_line):   # `= try {…}\n finally {…}`: hasta su última línea
                             end = off(m.end_line + 1)
-                        span = (a + hit.start(), end)
+                        # desde el principio de la línea si antes del nombre solo hay la
+                        # cabecera (`int Function(int) f(`: `Function(` no es una llamada de la clase)
+                        head = text[a:a + hit.start()]
+                        span = (a if not re.search(r"[;}]", head) else a + hit.start(), end)
             if span is None:   # sin llaves o sin cuerpo: sus líneas enteras
                 span = (off(m.start_line), off(m.end_line + 1))
             for i in range(max(span[0], lo), min(span[1], hi)):
@@ -460,7 +465,7 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
         head, name = re.split(r"[.:](?=[^.:]*$)", name, maxsplit=1)
         if ptype != "module":
             owner = re.split(r"[.:]", head)[-1]
-    if language == "kotlin" and name.startswith("`"):
+    if language in ("kotlin", "scala") and name.startswith("`"):
         name = name.strip("`")   # fun `returns 200 when ok`()
     reserved = {"if", "for", "while", "switch", "return", "throw", "else", "catch"}
     if language not in _KEYWORD_DEF:
