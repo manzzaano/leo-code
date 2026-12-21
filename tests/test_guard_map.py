@@ -252,3 +252,48 @@ def test_build_map_sin_copias_da_el_mismo_mapa(motor):
     caps = _caps(root)
     assert guard_hook.build_guard_map(caps, str(root)) == guard_hook.build_guard_map(
         list(guard_hook._detached(caps).values()), str(root), detach=False)
+
+
+def test_hilos_reales_nunca_dos_mapas_a_la_vez_y_ningun_cambio_se_pierde(monkeypatch, tmp_path):
+    """Carrera real: muchos hilos agendan mientras el mapa se construye. Nunca dos builds del
+    mismo repo a la vez, y un agendado durante un build produce otro build después."""
+    import subprocess
+    import threading
+    import time
+    monkeypatch.setattr(engine, "_GUARD_MAP_EVERY_S", 0.0)
+    monkeypatch.setattr(engine, "_guard_maps", {})
+    monkeypatch.setattr(engine, "_guard_map_again", set())
+    lock, state = threading.Lock(), {"now": 0, "max": 0, "builds": 0}
+
+    def lento(*a, **k):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+            state["builds"] += 1
+        time.sleep(0.05)
+        with lock:
+            state["now"] -= 1
+        return subprocess.CompletedProcess(a, 0, "", "")
+    monkeypatch.setattr(subprocess, "run", lento)
+    repo = str(tmp_path)
+
+    def martillo():
+        for _ in range(30):
+            engine.schedule_guard_map(repo)
+            time.sleep(0.003)
+    hs = [threading.Thread(target=martillo) for _ in range(8)]
+    for h in hs:
+        h.start()
+    for h in hs:
+        h.join()
+    engine.schedule_guard_map(repo)            # el último cambio, tras todos los demás
+    t_end = time.monotonic() + 10
+    while time.monotonic() < t_end:            # esperar a que se vacíe la cola
+        with engine._guard_map_lock:
+            idle = engine._guard_maps.get(repo, (None, None))[1] is None and repo not in engine._guard_map_again
+        if idle and state["now"] == 0:
+            break
+        time.sleep(0.02)
+    assert state["max"] == 1, "dos mapas del mismo repo a la vez"
+    assert state["builds"] >= 2                # hubo agendados durante un build: otro después
+    assert engine._guard_maps[repo][0] is not None
