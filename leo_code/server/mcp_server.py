@@ -504,19 +504,21 @@ def _get_context(args: dict) -> str:
 
     tok = count_tokens(ctx)
     raw = sum(_raw_tokens(f) for f in files)
-    saving = (f" · the {len(files)} source files it draws from are ~{raw:,} tokens "
-              f"(-{round(100 * (1 - tok / raw))}%)") if raw > tok else ""
-    header = (f"[leo-mcp · {tok:,} tokens of code context{saving} · "
-              f"{result['capsules_total']:,} symbols indexed]\n"
-              "[Extracted from the AST: the relevant symbols with their bodies. Answer from this; "
-              "don't re-read these files unless you need exact lines that are missing.]\n\n")
+    # Cabecera y pie cortos (~130 tokens fijos por llamada antes). Se mantiene la orden de
+    # contestar con esto y no releer: sin ella el agente abría cada archivo.
+    saving = (f" from {len(files)} files of ~{raw:,} (-{round(100 * (1 - tok / raw))}%)"
+              if raw > tok else "")
+    header = (f"[leo-mcp · {tok:,} tokens of AST context{saving} · "
+              f"{result['capsules_total']:,} symbols. Answer from this; re-read a file only "
+              "for lines missing here.]\n\n")
     missing = _unknown_identifiers(query, repo)
     if missing:   # sin esto, `frobnicate_widget` daba otros símbolos como si fueran él
         header += (f"[note: no symbol named {', '.join(f'`{_short(m, 60)}`' for m in missing[:3])} "
                    "in the index; below is what matches the rest of the query]\n\n")
-    sources = ("\n\n[sources already included: " + ", ".join(files) + "]") if files else ""
-    footer = ('\n\n[more: get_context("<symbol>") for one symbol · graph for callers, impact, '
-              "call paths and untested dependents]")
+    # Cada símbolo ya lleva su archivo: la lista solo hace falta si alguno no lo dice.
+    sources = ("\n\n[sources: " + ", ".join(files) + "]") if files and not all(
+        f.replace("\\", "/") in ctx.replace("\\", "/") for f in files) else ""
+    footer = '\n\n[more: get_context("<symbol>") · graph op=who_calls|impact|guard]'
     return _relativize(header + ctx + sources + footer, repo)
 
 

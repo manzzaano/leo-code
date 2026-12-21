@@ -37,7 +37,7 @@ def test_get_context_mismo_orden_con_cualquier_semilla_de_hash():
             "'docstring':'d','parametros':'x','calls':'g','imports':'os','lineas':'1-2'}}]))")
     outs = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                            env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in "1234"}
-    assert len(outs) == 1 and "File Path" in outs.pop()
+    assert len(outs) == 1 and "File: a.py" in outs.pop()
 
 
 def test_content_bytes_no_se_toma_por_comprimido():

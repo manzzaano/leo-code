@@ -191,7 +191,7 @@ def _build_nodes_from_config(
             props["content"] = body
 
         if config.include_calls and c.calls:
-            props["calls"] = ", ".join(_names(c)[:8])
+            props["calls"] = ", ".join(list(dict.fromkeys(_names(c)))[:8])
 
         if config.include_imports and c.imports:
             props["imports"] = ", ".join(c.imports[:8])
@@ -207,7 +207,7 @@ def _build_nodes_from_config(
 
         if i == 0 and config.include_callees:
             # Callees del target
-            for call in _names(c)[:8]:
+            for call in list(dict.fromkeys(_names(c)))[:8]:
                 if call in all_by_name and call not in seen:
                     callee = all_by_name[call]
                     seen.add(callee.name)
@@ -232,7 +232,7 @@ def _build_nodes_from_config(
                             "signature": caller.signature,
                             "file_path": caller.file_path,
                             "docstring": caller.docstring or "",
-                            "calls": ", ".join(_names(caller)[:5]),
+                            "calls": ", ".join(list(dict.fromkeys(_names(caller)))[:5]),
                         },
                     })
 
@@ -408,7 +408,7 @@ def _compress_query(top_capsules: list[Capsule], budget_tokens: int, extra_bodie
         if c.file_path and c.file_path != lead_file:
             props["file_path"] = c.file_path
         if c.calls:
-            props["calls"] = ", ".join(_names(c)[:8])
+            props["calls"] = ", ".join(list(dict.fromkeys(_names(c)))[:8])
         if c.imports:
             props["imports"] = ", ".join(c.imports[:8])
         if "parametros" in c.properties:
@@ -534,7 +534,7 @@ def _compress_optimize(top_capsules: list[Capsule], all_capsules: list[Capsule])
             "file_path": c.file_path,
             "docstring": c.docstring or "",
             "lineas": c.properties.get("lineas", c.end_line - c.start_line + 1),
-            "calls": ", ".join(_names(c)[:8]),
+            "calls": ", ".join(list(dict.fromkeys(_names(c)))[:8]),
         }
         if c.content:
             props["content"] = body

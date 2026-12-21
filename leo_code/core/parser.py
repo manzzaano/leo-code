@@ -510,6 +510,11 @@ def extract_from_python(content: str, file_path: str) -> list[Capsule]:
             lines = (node.end_lineno or node.lineno) - node.lineno + 1
             prefix = "async def" if is_async else "def"
             sig = f"{prefix} {node.name}({', '.join(params)}) -> {returns}"
+            # Lo que se muestra: la firma real (*args, **kwargs, keyword-only, `/`) y `->` solo
+            # si está anotado. `sig` (la reconstruida) sigue siendo la del id: cambiarla
+            # invalidaría embeddings y mapas de guard ya guardados.
+            shown_sig = (f"{prefix} {node.name}({ast.unparse(node.args)})"
+                         + (f" -> {ast.unparse(node.returns)}" if node.returns else ""))
 
             calls = _node_calls(node)
 
@@ -533,7 +538,7 @@ def extract_from_python(content: str, file_path: str) -> list[Capsule]:
 
             props = {
                 "parametros": ", ".join(params),
-                "tipo_retorno": returns,
+                "tipo_retorno": returns if node.returns else "",
                 "lineas": lines,
                 "module": module_name,
                 **_resolution_props(node),
@@ -545,7 +550,7 @@ def extract_from_python(content: str, file_path: str) -> list[Capsule]:
                 id=_make_id(file_path, node.lineno, sig),
                 type=ftype, name=node.name, file_path=file_path,
                 start_line=node.lineno, end_line=node.end_lineno or node.lineno,
-                language="python", signature=sig,
+                language="python", signature=shown_sig,
                 content=_segment(src_lines, node) or ast.unparse(node),
                 docstring=doc, calls=calls,
                 properties=props,
@@ -633,6 +638,8 @@ def extract_from_python(content: str, file_path: str) -> list[Capsule]:
                 m_ret = ast.unparse(m.returns) if m.returns else "None"
                 m_prefix = "async def" if isinstance(m, ast.AsyncFunctionDef) else "def"
                 m_sig = f"{m_prefix} {node.name}.{m.name}({', '.join(m_args)}) -> {m_ret}"
+                m_shown = (f"{m_prefix} {node.name}.{m.name}({ast.unparse(m.args)})"   # ver shown_sig
+                           + (f" -> {ast.unparse(m.returns)}" if m.returns else ""))
                 m_calls = _node_calls(m)
                 m_decos = [ast.unparse(d) for d in m.decorator_list] if m.decorator_list else []
                 m_props = {"class": node.name, "qualified": f"{node.name}.{m.name}",
@@ -646,7 +653,7 @@ def extract_from_python(content: str, file_path: str) -> list[Capsule]:
                     id=_make_id(file_path, m.lineno, m_sig),
                     type="method", name=m.name, file_path=file_path,
                     start_line=m.lineno, end_line=m.end_lineno or m.lineno,
-                    language="python", signature=m_sig,
+                    language="python", signature=m_shown,
                     content=_segment(src_lines, m) or ast.unparse(m),
                     docstring=ast.get_docstring(m), calls=m_calls,
                     properties=m_props,
