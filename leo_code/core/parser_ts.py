@@ -606,4 +606,6 @@ def _extract(content: str, file_path: str, language: str) -> tuple[list[Capsule]
                     cid, k = f"{base}:{cols[i]}:{k}", k + 1
                 used.add(cid)
                 caps[i].id = cid
+    from leo_code.core.parser_generic import attach_owner_classes
+    attach_owner_classes(caps)
     return caps, tree.root_node

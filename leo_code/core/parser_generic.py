@@ -46,6 +46,11 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
     },
     "java": {
         "method": r"(?:public|private|protected)\s+(?:static\s+)?(?:final\s+)?(?:\w+(?:<[^>]+>)?\s+)?(\w+)\s*\((.*?)\)",
+        # sin modificador de acceso (paquete): `void bar() {`, `static <T> List<T> of(…)`
+        "pkg_method": (r"^[ \t]*(?:(?:static|final|abstract|synchronized|native|default)\s+)*"
+                       r"(?:<[^>\n]+>\s+)?(?!(?:return|new|else|throw|case|yield|package|import|record|class|interface|enum)\b)"
+                       r"[A-Za-z_][\w.]*(?:<[^>\n]*>)?(?:\[\])*\s+(\w+)\s*\(([^)\n]*)\)"
+                       r"(?=[^;{=\n]*\{)"),
         "class": r"(?:public\s+)?(?:abstract\s+)?class\s+(\w+)",
         "interface": r"(?:public\s+)?interface\s+(\w+)",
         "enum": r"(?:public\s+)?enum\s+(\w+)",
@@ -209,7 +214,35 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
             if cap:
                 capsules.append(cap)
 
+    attach_owner_classes(capsules)
     return capsules
+
+
+_OWNER_TYPES = {"class"}
+_METHOD_TYPES = {"function", "method"}
+
+
+def attach_owner_classes(caps: list[Capsule]) -> None:
+    """Pone `properties["class"]` a cada función cuyo contenedor más interno es una clase
+    (`Foo.bar` en get_context para TS, Java, Rust, Ruby…; Python y Go ya lo traen). Una
+    función anidada en otra no es método. Orden por inicio: una pasada con pila."""
+    spans = sorted((c for c in caps if c.type in _OWNER_TYPES | _METHOD_TYPES
+                    and c.end_line >= c.start_line),
+                   # en la misma línea, clase y luego método antes que una función interna
+                   key=lambda c: (c.start_line, -c.end_line, c.type not in _OWNER_TYPES,
+                                  c.type != "method"))
+    stack: list[Capsule] = []
+    for c in spans:
+        while stack and stack[-1].end_line < c.start_line:
+            stack.pop()
+        while stack and stack[-1].end_line < c.end_line:   # rangos aproximados que se cruzan
+            stack.pop()
+        if c.type in _METHOD_TYPES and stack and stack[-1].type in _OWNER_TYPES:
+            props = c.properties if c.properties is not None else {}
+            if not props.get("class") and "." not in c.name and stack[-1].name != c.name:
+                props["class"] = stack[-1].name
+                c.properties = props
+        stack.append(c)
 
 
 _IMPORT_TYPES = {"import", "require", "include", "using", "use", "import_block"}
@@ -293,6 +326,7 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
 
     type_map = {
         "function": "function", "arrow": "function", "method": "function", "def": "function",
+        "pkg_method": "function",
         "class": "class", "struct": "class", "interface": "class",
         "enum": "class", "impl": "class", "trait": "class", "module": "class", "type": "class",
         "mod": "class", "record": "class", "table": "class", "view": "class",
