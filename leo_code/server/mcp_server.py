@@ -114,6 +114,26 @@ def _relativize(text: str, repo: str) -> str:
     return text.replace("\\", "/").replace(pref, "")
 
 
+_TEXT_ARGS = ("op", "symbol", "src", "dst", "repo_path", "query", "task_type")
+
+
+def _check_args(args: dict) -> None:
+    """Tipos de los argumentos: un error que dice qué argumento está mal, no un
+    "'int' object has no attribute 'strip'" que el agente no sabe arreglar."""
+    for k in _TEXT_ARGS:
+        if args.get(k) is not None and not isinstance(args[k], str):
+            raise ValueError(f"'{k}' must be a string, got {type(args[k]).__name__}.")
+    b = args.get("budget_tokens")
+    if b is not None and (isinstance(b, bool) or not isinstance(b, int) or b < 0):
+        raise ValueError("'budget_tokens' must be a whole number >= 0 (0 = automatic).")
+
+
+def _short(text: str, n: int = 80) -> str:
+    """Lo que se repite de la entrada en un mensaje: acotado (1 MB de símbolo volvía
+    entero, dos veces, al contexto del agente)."""
+    return text if len(text) <= n else text[:n] + "…"
+
+
 def _repo(args: dict) -> str:
     """repo_path explícito > LEO_REPO > cwd del server, este solo si es un proyecto."""
     rp = (args.get("repo_path") or "").strip()
@@ -126,7 +146,7 @@ def _repo(args: dict) -> str:
                 "indexed. Pass repo_path with the repository root.")
     repo = os.path.abspath(rp)
     if not os.path.isdir(repo):
-        raise ValueError(f"repo_path is not a directory: {repo}")
+        raise ValueError(f"repo_path is not a directory: {_short(repo, 300)}")
     return repo
 
 
@@ -292,10 +312,12 @@ def _known(gq: GraphQuery, s: str) -> bool:
 # Recuperación in-band: símbolo desconocido → candidatos cercanos, para que el
 # siguiente intento del agente sea otra llamada MCP y no una regresión a grep.
 def _not_found(gq: GraphQuery, name: str) -> str:
-    cands = difflib.get_close_matches(name, list(gq.by_name), n=5, cutoff=0.55)
+    cands = (difflib.get_close_matches(name, list(gq.by_name), n=5, cutoff=0.55)
+             if len(name) <= 200 else [])
+    shown = _short(name)
     hint = ("Closest symbols: " + ", ".join(f"`{c}`" for c in cands) + ". Retry graph with one of them."
-            if cands else f'Try get_context("{name}") for a text search.')
-    return (f"Symbol '{name}' is not in the call graph. {hint} "
+            if cands else f'Try get_context("{shown}") for a text search.')
+    return (f"Symbol '{shown}' is not in the call graph. {hint} "
             "(Graph symbols are functions, methods, classes and Python module constants; "
             "class attributes, local variables and inline arrow functions are not.)")
 
@@ -365,9 +387,10 @@ def _who_calls(gq: GraphQuery, symbol: str) -> str:
 
 
 def _graph(args: dict) -> str:
+    _check_args(args)
     op = args.get("op")
     if op not in _NEEDS:
-        raise ValueError(f"Invalid op {op!r}. Use one of: {', '.join(_GRAPH_OPS)}")
+        raise ValueError(f"Invalid op {_short(repr(op))}. Use one of: {', '.join(_GRAPH_OPS)}")
     missing = [k for k in _NEEDS[op] if not str(args.get(k) or "").strip()]
     if missing:
         raise ValueError(f"graph op={op} requires: {', '.join(missing)}")
@@ -418,6 +441,7 @@ def _raw_tokens(path: str) -> int:
 
 
 def _get_context(args: dict) -> str:
+    _check_args(args)
     query = str(args.get("query") or "").strip()
     if not query:
         raise ValueError("get_context requires 'query'.")
@@ -448,7 +472,7 @@ def _get_context(args: dict) -> str:
         ctx = ctx.lstrip("\n")
     if not ctx.strip():
         # Sin esto el agente recibía "0 tokens of code context · Answer from this" en blanco.
-        return (f'[leo-mcp · no symbol matched "{query}" · {result["capsules_total"]:,} symbols indexed]\n'
+        return (f'[leo-mcp · no symbol matched "{_short(query)}" · {result["capsules_total"]:,} symbols indexed]\n'
                 'Name a function, class or file in the query, or find a symbol with graph op=where.')
 
     tok = count_tokens(ctx)

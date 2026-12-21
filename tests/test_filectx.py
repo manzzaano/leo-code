@@ -1,6 +1,7 @@
 """Smoke test del CLI leo_code.filectx: vista comprimida de un archivo vía subprocess
 (es un script standalone con sys.exit, no una función importable)."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,8 @@ def _run_filectx(repo: Path, file: str) -> subprocess.CompletedProcess:
         [sys.executable, "-m", "leo_code.filectx", file, "--repo", str(repo)],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         cwd=REPO_ROOT,
+        # caché propia: con la del usuario dejaba una carpeta por ejecución de la suite
+        env={**os.environ, "LEO_CACHE_DIR": str(repo / ".leo-test-cache")},
     )
 
 

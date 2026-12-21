@@ -315,8 +315,12 @@ def prune_cache(now: float | None = None) -> tuple[int, int]:
             if d.is_symlink() or not d.is_dir() or not _REPO_DIR.fullmatch(d.name):
                 continue
             children = list(d.iterdir())
+            if not children:
+                d.rmdir()   # vacía (rmdir no borra nada más): la dejaba el barrido de formatos
+                dirs += 1   # viejos y luego ya no la reconocía; se acumulaban por cientos
+                continue
             if not any(_INDEX_FILE.fullmatch(c.name) or c.name.startswith("guard-map")
-                       or c.name == _LAST_USED for c in children):
+                       or c.name in (_LAST_USED, _ORIGIN) for c in children):
                 continue   # no es una carpeta de índice de leo-mcp: no se toca
             newest = max((c.stat().st_mtime for c in children), default=d.stat().st_mtime)
             gone = _origin_gone(d)
@@ -333,6 +337,10 @@ def prune_cache(now: float | None = None) -> tuple[int, int]:
                         files += 1
                 except OSError:
                     continue
+            rest = {c.name for c in d.iterdir()}
+            if not rest or rest <= {_ORIGIN, _LAST_USED}:   # sin índice ni mapa: nada que guardar
+                shutil.rmtree(d)
+                dirs += 1
         except OSError:
             continue   # otro proceso escribiendo o borrando a la vez: ya se barrerá
     return files, dirs
@@ -502,14 +510,17 @@ def ensure_structural(repo: str) -> dict | None:
         paths = None   # rutas que vio el watcher; None = walk completo
         if last is not None:
             elapsed = time.monotonic() - last
-            if elapsed < _RESYNC_S:
-                return None
             if watching:
+                # Con watcher, mirar lo que vio es gratis: sin esperar _RESYNC_S. Antes, un
+                # agente que editaba y consultaba enseguida leía el grafo anterior durante
+                # 5 s (función renombrada "no está en el grafo", la borrada aún "definida").
                 dirty, seen = idx.take_changes(repo)
                 if elapsed < _MAX_STALE_S:
                     if not dirty:
                         return None
                     paths = seen
+            elif elapsed < _RESYNC_S:
+                return None
         path = repo_index_path(repo)
         t0 = time.perf_counter()
         action = "sync"

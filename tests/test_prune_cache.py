@@ -158,3 +158,21 @@ def test_escribir_el_indice_anota_su_origen(cache, tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "_WATCH", False)
     engine.ensure_structural(str(repo))
     assert (engine.repo_index_path(str(repo)).parent / "origin").read_text(encoding="utf-8") == str(repo)
+
+
+def test_carpetas_que_se_quedan_vacias_se_borran(cache):
+    """Borrar un formato viejo dejaba la carpeta vacía y luego no la reconocía como suya:
+    900 carpetas vacías acumuladas en un equipo real."""
+    cur = engine._INDEX_FORMAT
+    solo_viejo = cache / "a-1234abcd"
+    _f(solo_viejo / f"index-v{cur - 1}.json.gz")
+    vacia = cache / "b-1234abcd"
+    vacia.mkdir(parents=True)
+    con_origen = cache / "c-1234abcd"
+    _f(con_origen / "origin")
+    viva = cache / "d-1234abcd"
+    _f(viva / f"index-v{cur}.json.gz")
+    ajena = cache / "notas"            # no tiene el nombre de una carpeta de índice
+    ajena.mkdir(parents=True)
+    engine.prune_cache()
+    assert sorted(p.name for p in cache.iterdir()) == ["d-1234abcd", "notas"]

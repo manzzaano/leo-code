@@ -244,3 +244,20 @@ def test_observer_que_muere_siempre_cae_al_walk(repo):
         assert idx.watch(r) is False
     finally:
         idx.stop_watch()
+
+
+def test_con_watcher_una_edicion_se_ve_sin_esperar_el_intervalo(repo, eng, monkeypatch):
+    """Un agente edita y vuelve a consultar en el mismo segundo: el grafo ya debe tenerlo.
+    Antes, con watcher, se esperaban igualmente _RESYNC_S (5 s) desde el último sync."""
+    monkeypatch.setattr(eng, "_RESYNC_S", 3600.0)        # sin watcher, no re-walkearía en la hora
+    monkeypatch.setattr(eng, "_WATCH", True)
+    r = os.path.abspath(str(repo))
+    eng.ensure_structural(r)
+    if not eng._get_indexer().watch(r):
+        pytest.skip("sin watcher en esta máquina")
+    assert "a" in _names(r)
+    (repo / "a.py").write_text("def a2():\n    return 1\n", encoding="utf-8")
+    (repo / "src" / "b.py").unlink()
+    got = _until(lambda: (eng.ensure_structural(r), _names(r))[1]
+                 if "a2" in _names(r) and "b" not in _names(r) else (eng.ensure_structural(r), None)[1])
+    assert got is not None and "a2" in got and "a" not in got and "b" not in got
