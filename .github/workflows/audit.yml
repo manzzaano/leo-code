@@ -47,10 +47,22 @@ jobs:
       - run: pip install -e ".[dev]" coverage   # coverage_oracle corre la suite: necesita los extras
       - name: Compilador TypeScript (oráculo TS independiente)
         run: npm install typescript@5     # `node benchmark/ts_oracle.js` requiere tsc
+      # Versión FIJA de cada repo: si la auditoría falla, es por un cambio de leo-mcp y no
+      # porque el proyecto de fuera cambió (el 14/12 un commit nuevo de django rompió la CI sin
+      # que leo-mcp cambiara). Para subirlas: git ls-remote https://github.com/<repo> HEAD.
       - name: Clonar repos reales
         run: |
+          pin() { case "$1" in
+            django/django)        echo 75c356457b9c742933124e6dc2eb7422135c5c30 ;;
+            sympy/sympy)          echo 25840cae62b70c4f3cd5ed6f534f0d377718a561 ;;
+            scipy/scipy)          echo 8b0a1213922fa52d64d0cab93d7645484780cfe2 ;;
+            microsoft/TypeScript) echo fa381208a351c8293d38ea796aed80374e92b87a ;;
+            *) echo "sin versión fija para $1" >&2; exit 1 ;;
+          esac; }
           for slug in ${{ matrix.repos }}; do
-            git clone --depth 1 "https://github.com/$slug.git" "/tmp/${slug#*/}"
+            d="/tmp/${slug#*/}"; sha=$(pin "$slug")
+            git init -q "$d" && git -C "$d" fetch -q --depth 1 "https://github.com/$slug.git" "$sha" \
+              && git -C "$d" checkout -q FETCH_HEAD
           done
       - name: ${{ matrix.name }}
         env:

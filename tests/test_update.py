@@ -3,6 +3,8 @@ import json
 import time
 from argparse import Namespace
 
+import os
+
 import pytest
 
 from leo_code import __version__, update
@@ -141,9 +143,9 @@ def test_si_no_sube_no_dice_que_es_la_ultima(monkeypatch, capsys):
     assert code == 1 and "still" in out and "already the latest" not in out
 
 
+@pytest.mark.skipif(os.name != "nt", reason="comportamiento de Windows: fingir os.name rompe pathlib")
 def test_exe_en_uso_se_detecta_sin_moverlo(monkeypatch, tmp_path):
     import builtins
-    monkeypatch.setattr(update.os, "name", "nt")
     exe = tmp_path / "leo-mcp.exe"
     exe.write_bytes(b"MZ")
     monkeypatch.setattr("sysconfig.get_path", lambda name: str(tmp_path))
@@ -157,14 +159,14 @@ def test_exe_en_uso_se_detecta_sin_moverlo(monkeypatch, tmp_path):
     assert exe.exists() and not list(tmp_path.glob("*.probe"))
 
 
+@pytest.mark.skipif(os.name != "nt", reason="comportamiento de Windows: fingir os.name rompe pathlib")
 def test_pip_con_el_exe_en_uso_no_toca_nada(monkeypatch, capsys):
-    monkeypatch.setattr(update.os, "name", "nt")
     code, corridos, out = _run(monkeypatch, "pip", capsys, busy=["leo-mcp.exe"])
     assert code == 1 and corridos == [] and "Nothing was changed" in out
 
 
+@pytest.mark.skipif(os.name != "nt", reason="comportamiento de Windows: fingir os.name rompe pathlib")
 def test_pip_lanzado_desde_su_exe_en_windows_da_el_comando_con_python(monkeypatch, capsys):
-    monkeypatch.setattr(update.os, "name", "nt")
     code, corridos, out = _run(monkeypatch, "pip", capsys, argv0=r"C:\v\Scripts\leo-mcp.exe")
     assert code == 1 and corridos == [] and "-m leo_code.cli update" in out
 
