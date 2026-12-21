@@ -306,3 +306,15 @@ def test_brace_call_false_positives_and_long_identifiers():
     for lang in ("kotlin", "swift", "java", "go"):
         extract_generic("fun f() {\n  " + "a" * 100000 + "\n}\n", "a", lang)
     assert time.perf_counter() - t < 2   # `(\w+)\s*\(` volvía a empezar en cada letra: 60 s
+
+
+def test_elixir_unclosed_sigils_are_linear():
+    import time
+    from leo_code.core.parser_generic import extract_generic
+    src = "defmodule M do\n" + "  x = ~s(a\n" * 20000 + "end\n"
+    t = time.perf_counter()
+    extract_generic(src, "a.ex", "elixir")
+    assert time.perf_counter() - t < 3   # antes: 50 s (cada `~s(` recorría el resto)
+    ok = "defmodule M do\n  def ff do\n    x = ~s(a do end)\n    gg(x)\n  end\nend\n"
+    by = {c.name: (c.start_line, c.end_line, c.calls) for c in extract_generic(ok, "a.ex", "elixir")}
+    assert by["ff"] == (2, 5, ["gg"])

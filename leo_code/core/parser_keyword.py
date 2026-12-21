@@ -34,8 +34,11 @@ def mask_parts(language: str) -> list[str] | None:
     if language == "elixir":
         # sigils `~r/…/`, `~s(…)`, `~w[…]`, `~H"""…"""`: un `do`/`end`/`#` dentro no es código
         sigil = (r"~[a-zA-Z]\w*(?:\x22\x22\x22[\s\S]*?(?:\x22\x22\x22|\Z)|'''[\s\S]*?(?:'''|\Z)"
-                 r"|/(?:\\.|[^/\\\n])*/|\((?:\\.|[^)\\])*\)|\[(?:\\.|[^\]\\])*\]|\{(?:\\.|[^}\\])*\}"
-                 r"|\|(?:\\.|[^|\\\n])*\||\x22(?:\\.|[^\x22\\])*\x22|'(?:\\.|[^'\\])*'|<(?:\\.|[^>\\])*>)[a-zA-Z]*")
+                 # sin cerrar llegan al final (como los heredocs): si no, cada `~s(` volvía a
+                 # recorrer el resto del archivo (50.000 `~s(`: 106 s)
+                 r"|/(?:\\.|[^/\\\n])*/|\((?:\\.|[^)\\])*(?:\)|\Z)|\[(?:\\.|[^\]\\])*(?:\]|\Z)"
+                 r"|\{(?:\\.|[^}\\])*(?:\}|\Z)|\|(?:\\.|[^|\\\n])*\||\x22(?:\\.|[^\x22\\])*(?:\x22|\Z)"
+                 r"|'(?:\\.|[^'\\])*(?:'|\Z)|<(?:\\.|[^>\\])*(?:>|\Z))[a-zA-Z]*")
         return [sigil, r'"""[\s\S]*?(?:"""|\Z)', r"'''[\s\S]*?(?:'''|\Z)", _DQ, _SQ, r"#[^\n]*"]
     if language == "julia":
         # `A'` es trasponer: comilla simple solo como carácter ('a', '\n')
