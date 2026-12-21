@@ -19,6 +19,12 @@ from leo_code import index_hook
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def _cache_aislada(tmp_path, monkeypatch):
+    """run() deja una marca por repo en la caché: que no sea la real del usuario."""
+    monkeypatch.setenv("LEO_CACHE_DIR", str(tmp_path / "cache-aislada"))
+
+
 def _espera(cond, segundos: float) -> bool:
     fin = time.monotonic() + segundos
     while time.monotonic() < fin:
@@ -109,3 +115,21 @@ def test_la_indicacion_se_calla_con_su_escotilla(tmp_path):
     p = _proceso(json.dumps({"cwd": str(repo)}),
                  {"LEO_CACHE_DIR": str(tmp_path / "cache"), "LEO_SESSION_HINT": "0"})
     assert p.returncode == 0 and p.stdout == ""
+
+
+def test_varias_sesiones_a_la_vez_lanzan_un_solo_indexado(tmp_path, monkeypatch):
+    import os
+    import time
+    monkeypatch.setenv("LEO_CACHE_DIR", str(tmp_path / "cache"))
+    repo = tmp_path / "r"
+    (repo / ".git").mkdir(parents=True)
+    lanzados = []
+    monkeypatch.setattr(index_hook, "_spawn", lambda cmd: lanzados.append(cmd))
+    for _ in range(3):
+        index_hook.run({"cwd": str(repo)})
+    assert len(lanzados) == 1
+    stamp = next((tmp_path / "cache" / "run").glob("index-hook-*"))
+    viejo = time.time() - index_hook._RECENT_S - 1
+    os.utime(stamp, (viejo, viejo))                  # pasado el margen: otra vez
+    index_hook.run({"cwd": str(repo)})
+    assert len(lanzados) == 2

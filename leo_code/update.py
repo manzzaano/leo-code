@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -177,8 +178,18 @@ def _extras() -> str:
     return "[semantic]" if importlib.util.find_spec("sentence_transformers") else ""
 
 
-def _python_cmd() -> str:
-    return f'"{sys.executable}" -m leo_code.cli update'
+def _python_cmd(for_human: bool = False) -> str:
+    """El comando con este intérprete. Sin comillas si la ruta no tiene espacios; con ellas,
+    PowerShell necesita `& ` delante (pegado tal cual daba ParserError: Token inesperado -m).
+    El aviso al agente (for_human=False) va a bash, donde `&` sobra."""
+    exe = sys.executable
+    if os.name == "nt":
+        if for_human:   # PowerShell, la consola por defecto
+            return f'& "{exe}" -m leo_code.cli update' if re.search(r"[\s&()';,@$`{}]", exe) \
+                else f"{exe} -m leo_code.cli update"
+        # el agente lo corre en bash (Git Bash): sin comillas los \ se pierden
+        exe = exe.replace("\\", "/")
+    return f'"{exe}" -m leo_code.cli update'
 
 
 def update_command(method: str | None = None) -> str:
@@ -304,14 +315,14 @@ def cmd_update(args) -> int:
     if method in ("pip", "pipx") and os.name == "nt":
         if Path(sys.argv[0]).stem.lower().startswith("leo"):
             print("On Windows pip cannot replace leo-mcp.exe while it runs, and this command is"
-                  f" running from it. Run instead:\n  {_python_cmd()}")
+                  f" running from it. Run instead:\n  {_python_cmd(True)}")
             return 1
         busy = _busy_launchers()
         if busy:
             print(f"Not updated: {', '.join(busy)} is in use by open sessions, and Windows does not let"
                   " pip replace it (it would leave leo-mcp half-installed). Nothing was changed.\n"
                   "Close the sessions that use leo-mcp (Claude Code, Cursor...) and run again:\n"
-                  f"  {_python_cmd()}")
+                  f"  {_python_cmd(True)}")
             return 1
     if method == "uv" or (method == "pip" and not _has_pip()):
         uv = shutil.which("uv")

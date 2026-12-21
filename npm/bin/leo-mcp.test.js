@@ -41,3 +41,28 @@ test("which finds tools when Windows names the variable Path, not PATH", () => {
   // {...process.env} on Windows keeps the original casing: usually "Path".
   assert.strictEqual(which("uvx", { Path: dir, PATHEXT: ".EXE" }), exe);
 });
+
+test("venvs of other versions are marked, and deleted only a week after the mark", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { pruneVenvs } = require("./leo-mcp.js");
+  const isWin = process.platform === "win32";
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "leo-npm-"));
+  const venv = (v, complete = true) => {
+    const bin = path.join(dir, `venv-${v}`, isWin ? "Scripts" : "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    if (complete) fs.writeFileSync(path.join(bin, isWin ? "leo-mcp.exe" : "leo-mcp"), "");
+  };
+  const week = 7 * 24 * 3600 * 1000;
+  const now = 1_000_000_000_000;
+  venv("0.5.5"); venv("0.5.4"); venv("0.5.3"); venv("0.5.6", false);
+  fs.mkdirSync(path.join(dir, "cache"));
+  fs.writeFileSync(path.join(dir, "venv-0.5.3", ".leo-stale-since"), String(now - week - 1));
+  pruneVenvs(dir, "venv-0.5.5", now);
+  assert.deepStrictEqual(fs.readdirSync(dir).sort(), ["cache", "venv-0.5.4", "venv-0.5.5", "venv-0.5.6"]);
+  assert.ok(fs.existsSync(path.join(dir, "venv-0.5.4", ".leo-stale-since")));   // marked, kept
+  assert.ok(!fs.existsSync(path.join(dir, "venv-0.5.6", ".leo-stale-since")));  // half-built: untouched
+  assert.ok(!fs.existsSync(path.join(dir, "venv-0.5.5", ".leo-stale-since")));
+  fs.rmSync(dir, { recursive: true, force: true });
+});

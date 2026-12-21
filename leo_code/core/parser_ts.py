@@ -13,6 +13,7 @@ CallExpression cuyo callee es `identifier` (foo()) o `member_expression` (obj.fo
 
 from __future__ import annotations
 
+import posixpath
 import re
 import threading
 from pathlib import Path
@@ -158,20 +159,151 @@ def _outer_decorators(node) -> list:
     return out
 
 
-def _calls_in(node, extra=()) -> list[str]:
-    """Todos los nombres llamados dentro del subárbol (incluye anidados, como el oráculo)."""
+def _txt(n) -> str:
+    return n.text.decode("utf-8", "replace")
+
+
+def _imports(root, file_path: str) -> tuple[dict, dict]:
+    """Imports relativos del archivo: ({local: "ruta.*:original"}, {espacio: "ruta.*"}).
+    `ruta.*` es la ruta sin extensión del módulo importado (`./dup2` → `<dir>/dup2.*`): el
+    grafo la casa con `dup2.ts`, `dup2.tsx`, `dup2/index.ts`... Los de paquetes no: un
+    nombre importado de fuera no es una def del repo, pero un alias de ruta (`@/x`) sí lo
+    sería, así que siguen por nombre. Los default tampoco (su nombre local es libre)."""
+    binds: dict = {}
+    spaces: dict = {}
+    base = posixpath.dirname(str(file_path).replace("\\", "/"))
+    for st in root.children:
+        if st.type != "import_statement":
+            continue
+        src = st.child_by_field_name("source")
+        spec = _txt(src)[1:-1] if src is not None else ""
+        if not spec.startswith("."):
+            continue
+        stem = posixpath.normpath(posixpath.join(base, spec))
+        for ext in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"):
+            if stem.endswith(ext):
+                stem = stem[:-len(ext)]
+                break
+        stem += ".*"
+        for clause in st.children:
+            if clause.type != "import_clause":
+                continue
+            for part in clause.children:
+                if part.type == "named_imports":
+                    for sp in part.children:
+                        if sp.type != "import_specifier":
+                            continue
+                        name, alias = sp.child_by_field_name("name"), sp.child_by_field_name("alias")
+                        if name is None or name.type != "identifier":
+                            continue
+                        local = alias if alias is not None else name
+                        binds[_txt(local)] = f"{stem}:{_txt(name)}"
+                elif part.type == "namespace_import":
+                    ids = [c for c in part.children if c.type == "identifier"]
+                    if ids:
+                        spaces[_txt(ids[0])] = stem
+    return binds, spaces
+
+
+def _param_names(fn) -> set:
+    params = fn.child_by_field_name("parameters") or fn.child_by_field_name("parameter")
+    if params is None:
+        return set()
+    if params.type == "identifier":                       # `x => …`
+        return {_txt(params)}
+    out = set()
+    for p in params.children:
+        pat = p.child_by_field_name("pattern") if p.type in _PARAMS else p
+        if pat is not None and pat.type == "rest_pattern":   # `...b` (en tsc, un identificador)
+            pat = next((c for c in pat.children if c.type == "identifier"), None)
+        if pat is not None and pat.type == "identifier":
+            out.add(_txt(pat))
+        elif p.type == "assignment_pattern":             # JS `f(x = 1)`
+            left = p.child_by_field_name("left")
+            if left is not None and left.type == "identifier":
+                out.add(_txt(left))
+    return out
+
+
+def _param_shadows(n, name: str) -> bool:
+    """¿Un parámetro de una función que contiene `n` se llama `name`? Entonces `name()` es
+    ese parámetro y no el import (`function each(render) { render() }`)."""
+    p = n.parent
+    while p is not None:
+        if p.type in _FN_LIKE and name in _param_names(p):
+            return True
+        if p.type == "decorator" and p.parent is not None and p.parent.type == "class_body":
+            # en tsc el decorador de un método cuelga del método (ve sus parámetros); en
+            # tree-sitter es su hermano anterior
+            m = p.next_named_sibling
+            while m is not None and m.type in ("decorator", "comment"):
+                m = m.next_named_sibling
+            if m is not None and m.type in _FN_LIKE and name in _param_names(m):
+                return True
+        p = p.parent
+    return False
+
+
+def _site_target(n, binds: dict, spaces: dict) -> str | None:
+    """`ruta.*:nombre` si la llamada `n` va a un nombre importado (`f()`, `new F`, `<F/>`)
+    o a un miembro de un `import * as ns` (`ns.f()`); si no, None."""
+    if n.type == "call_expression":
+        fn = n.child_by_field_name("function")
+        while fn is not None and fn.type in ("unary_expression", "await_expression"):
+            fn = fn.children[-1] if fn.children else None
+    elif n.type == "new_expression":
+        fn = n.child_by_field_name("constructor")
+    elif n.type in ("jsx_opening_element", "jsx_self_closing_element"):
+        fn = n.child_by_field_name("name")
+    else:
+        return None
+    if fn is None:
+        return None
+    if fn.type == "identifier":
+        t = binds.get(_txt(fn))
+        return t if t and not _param_shadows(n, _txt(fn)) else None
+    if fn.type == "member_expression" and n.type != "jsx_opening_element":
+        obj, prop = fn.child_by_field_name("object"), fn.child_by_field_name("property")
+        if obj is not None and prop is not None and obj.type == "identifier" and _txt(obj) in spaces:
+            return f"{spaces[_txt(obj)]}:{_txt(prop)}"
+    return None
+
+
+def _calls_in(node, extra=(), imp=None) -> list[str]:
+    """Todos los nombres llamados dentro del subárbol (incluye anidados, como el oráculo).
+    Con `imp` (los imports del archivo), una llamada a un nombre importado de un archivo del
+    repo va como `ruta.*:original`: el grafo la lleva a la def de ESE archivo (con dos
+    `render` en el repo, antes iba a los dos) y deshace el alias (`import {a as b}`: `b()`
+    se perdía como llamada a `a`). Si el nombre se llama también de otra forma, va además
+    tal cual."""
     out: list[str] = []
     seen: set[str] = set()
+    quals: dict = {}
+    plain: set = set()
+    binds, spaces = imp if imp else ({}, {})
     stack = [node, *extra]
     while stack:
         n = stack.pop()
         namer = _CALL_NODES.get(n.type)
         if namer:
             nm = namer(n)
-            if nm and nm not in seen:
-                seen.add(nm); out.append(nm)
+            if nm:
+                t = _site_target(n, binds, spaces) if (binds or spaces) else None
+                if t:
+                    quals.setdefault(nm, []).append(t)
+                else:
+                    plain.add(nm)
+                if nm not in seen:
+                    seen.add(nm); out.append(nm)
         stack.extend(n.children)
-    return out
+    if not quals:
+        return out
+    res: list[str] = []
+    for nm in out:
+        if nm in plain:
+            res.append(nm)
+        res.extend(dict.fromkeys(quals.get(nm, ())))
+    return list(dict.fromkeys(res))
 
 
 # nodos-definición que el oráculo tsc también reconoce (FunctionDeclaration /
@@ -255,15 +387,117 @@ def _identifiers(node) -> list[str]:
     return [s for ch in node.children for s in _identifiers(ch)]
 
 
+# Ruta de servidor como sentencia: `app.get('/api/users/:id', handler)` (Express, Hono,
+# Fastify). En el nivel de módulo no caía en ninguna cápsula: la ruta no existía y su handler
+# quedaba sin llamadores. Es un símbolo `GET /api/users/:id` cuyas llamadas son las de la
+# sentencia más los handlers pasados como valor. MISMA regla en benchmark/ts_oracle.js.
+_ROUTE_RECV = frozenset(("app", "router", "server"))   # `api.get` suele ser un cliente axios
+_ROUTE_VERBS = frozenset(("get", "post", "put", "patch", "delete", "all"))
+_ROUTE_PATH = re.compile(r"/[\w\-/:.{}*]*", re.ASCII)
+
+
+def _route_stmt(node):
+    """(nombre, handlers) si `node` (expression_statement) declara una ruta; si no, None."""
+    call = node.children[0] if node.children else None
+    if call is None or call.type != "call_expression":
+        return None
+    fn, args = call.child_by_field_name("function"), call.child_by_field_name("arguments")
+    if fn is None or args is None or fn.type != "member_expression":
+        return None
+    obj, prop = fn.child_by_field_name("object"), fn.child_by_field_name("property")
+    if obj is None or prop is None or obj.type != "identifier":
+        return None
+    recv, verb = obj.text.decode("utf-8", "replace"), prop.text.decode("utf-8", "replace")
+    if recv not in _ROUTE_RECV or verb not in _ROUTE_VERBS:
+        return None
+    vals = [a for a in args.children if a.type not in ("(", ")", ",", "comment")]
+    if not vals or vals[0].type not in ("string", "template_string"):
+        return None
+    if any(ch.type == "template_substitution" for ch in vals[0].children):
+        return None
+    path = vals[0].text.decode("utf-8", "replace")[1:-1]
+    if not _ROUTE_PATH.fullmatch(path):
+        return None
+    handlers = []
+    for a in vals[1:]:
+        if a.type == "identifier":
+            handlers.append(a.text.decode("utf-8", "replace"))
+        elif a.type == "member_expression" and a.child_by_field_name("property") is not None:
+            handlers.append(a.child_by_field_name("property").text.decode("utf-8", "replace"))
+    return f"{verb.upper()} {path}", handlers
+
+
+# Inicio de una declaración de nivel superior: por donde se parte un archivo con errores.
+_TOP_DECL = re.compile(
+    r"(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
+    r"(?:function\b|class\b|interface\b|type\s+\w|enum\b|namespace\b|(?:const|let|var)\s+[\w$])")
+
+
 def extract_from_tree_sitter(content: str, file_path: str, language: str) -> list[Capsule]:
+    """Símbolos de un archivo TS/JS. Con un error de sintaxis, tree-sitter mete el resto del
+    archivo en un nodo ERROR y se perdían todos los símbolos de detrás (`ok2` tras una
+    función rota): entonces se parsea cada declaración de nivel superior por separado y
+    solo se pierde la rota. (El oráculo tsc se salta los archivos con errores.)"""
+    caps, root = _extract(content, file_path, language)
+    if not root.has_error:
+        return caps
+    lines = content.split("\n")
+    starts = []
+    inside = _literal_rows(root)
+    for i, ln in enumerate(lines):
+        if not _TOP_DECL.match(ln) or i in inside:
+            continue
+        while i and lines[i - 1].lstrip().startswith("@"):   # sus decoradores van con ella
+            i -= 1
+        if not starts or i > starts[-1]:
+            starts.append(i)
+    if not starts or len(starts) > 5000:
+        return caps
+    bounds = ([0] if starts[0] else []) + starts + [len(lines)]
+    out: list[Capsule] = []
+    seen: set[str] = set()
+    for a, b in zip(bounds, bounds[1:]):
+        part, _ = _extract("\n".join(lines[a:b]), file_path, language)
+        for c in part:
+            if a:   # líneas (y ids) del archivo entero
+                head = f"{file_path}:{c.start_line}:"
+                c.start_line += a; c.end_line += a
+                if c.id.startswith(head):
+                    c.id = f"{file_path}:{c.start_line}:" + c.id[len(head):]
+            if c.id not in seen:
+                seen.add(c.id); out.append(c)
+    return out if len(out) >= len(caps) else caps
+
+
+_LITERALS = ("template_string", "string", "comment", "regex")
+
+
+def _literal_rows(root) -> set:
+    """Líneas que empiezan dentro de un string, template o comentario de varias líneas. Una
+    pasada: buscar el nodo de cada línea era lineal en un nodo ERROR enorme (387 s)."""
+    rows: set = set()
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        if n.type in _LITERALS:
+            a, b = n.start_point[0], n.end_point[0]
+            if b > a:
+                rows.update(range(a + 1, b + 1))
+            continue
+        stack.extend(n.children)
+    return rows
+
+
+def _extract(content: str, file_path: str, language: str) -> tuple[list[Capsule], object]:
     grammar = "javascript" if language == "javascript" else (
         "tsx" if str(file_path).endswith(".tsx") else "typescript")
     tree = _parser(grammar).parse(content.encode("utf-8"))
+    imp = _imports(tree.root_node, file_path)
     lines = content.split("\n")
     caps: list[Capsule] = []
     cols: list[int] = []   # columna de cada cápsula, para desempatar ids
 
-    def emit(name: str, kind: str, node) -> None:
+    def emit(name: str, kind: str, node, extra_calls=()) -> None:
         if _BS_U in name and not name.startswith(("'", '"', "[")):
             name = _ESCAPE.sub(lambda m: _chr(m.group(1) or m.group(2)), name)
         decos = _outer_decorators(node)
@@ -299,14 +533,19 @@ def extract_from_tree_sitter(content: str, file_path: str, language: str) -> lis
             start_line=start, end_line=end,
             language=language, signature=f"{kind} {name}",
             # un tipo no tiene aristas: `namespace` agregaría las de los símbolos que contiene
-            content=body[:3000], calls=[] if is_type else _calls_in(node, decos),
+            content=body[:3000],
+            calls=[] if is_type else list(dict.fromkeys([*_calls_in(node, decos, imp), *extra_calls])),
             properties={"lineas": end - start + 1},
         ))
 
     stack = [tree.root_node]
     while stack:
         n = stack.pop()
-        if n.type == "variable_declarator":
+        if n.type == "expression_statement":
+            route = _route_stmt(n)
+            if route:
+                emit(route[0], "function", n, route[1])
+        elif n.type == "variable_declarator":
             # `const f = () => …` / `const f = function(){}` / `const f = useCallback(() => …)`
             name_node = n.child_by_field_name("name")
             if (name_node is not None and name_node.type == "identifier"
@@ -367,4 +606,6 @@ def extract_from_tree_sitter(content: str, file_path: str, language: str) -> lis
                     cid, k = f"{base}:{cols[i]}:{k}", k + 1
                 used.add(cid)
                 caps[i].id = cid
-    return caps
+    from leo_code.core.parser_generic import attach_owner_classes
+    attach_owner_classes(caps)
+    return caps, tree.root_node

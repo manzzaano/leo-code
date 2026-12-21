@@ -8,6 +8,7 @@ import bisect
 import hashlib
 import re
 import sys
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable
@@ -37,6 +38,9 @@ class Capsule:
     end_line: int
     language: str
     signature: str
+    # El código del símbolo, comprimido si es largo (ver _content_get). Va antes de `content`:
+    # __init__ asigna los campos en orden y, detrás, pisaría lo que deja el setter.
+    _cz: object = field(default="", init=False, compare=False, repr=False)
     content: str
     docstring: Optional[str] = None
     calls: list[str] = field(default_factory=list)
@@ -57,6 +61,40 @@ class Capsule:
         self.called_by = _interned(self.called_by)
         self.imports = _interned(self.imports)
         self.properties = _interned(self.properties)
+
+
+# `content` comprimido en memoria: el código de los símbolos era la mayor parte de la RAM de
+# un índice. Solo los largos: en django, desde 1024 caracteres son el 9 % de los símbolos y
+# 20,8 de los 26,4 MB que se ahorrarían comprimiéndolo todo. Coste: la reconstrucción en
+# frío lee el código de todos (frontera HTTP) y descomprimir los grandes suma ~1,3 µs por
+# símbolo (local, django: 15,1 → 16,5); subir el umbral apenas lo baja, porque lo caro son
+# los textos más grandes. Ver el presupuesto de la auditoría (e).
+_CZ_MIN = 1024
+
+
+class _Z(bytes):
+    """Texto comprimido; un `bytes` que llegue como content se guarda tal cual."""
+    __slots__ = ()
+
+
+def _content_get(self) -> str:
+    v = self._cz
+    return zlib.decompress(v).decode("utf-8", "surrogatepass") if type(v) is _Z else v
+
+
+def _content_set(self, v) -> None:
+    if type(v) is str and len(v) >= _CZ_MIN:
+        v = _Z(zlib.compress(v.encode("utf-8", "surrogatepass"), 1))
+    self._cz = v
+
+
+def has_content(c) -> bool:
+    """`bool(c.content)` sin descomprimir: en bucles sobre todo el índice."""
+    v = getattr(c, "_cz", None)
+    return bool(c.content if v is None else v)
+
+
+Capsule.content = property(_content_get, _content_set)
 
 
 def _make_id(file_path: str, start_line: int, signature: str) -> str:
@@ -179,30 +217,60 @@ def _resolution_props(node) -> dict:
     return props
 
 
+_SCOPES = (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+           ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _bound(n) -> str | None:
+    """Nombre que liga el nodo `n` en su ámbito, o None."""
+    if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+        return n.id
+    if isinstance(n, ast.arg):
+        return n.arg
+    if isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
+        return n.name
+    if isinstance(n, ast.MatchMapping) and n.rest:
+        return n.rest
+    return None
+
+
+def _uses(node) -> set[str]:
+    """Nombres de llamada o receptores de las llamadas bajo `node` (como `used` en _shadowed)."""
+    out = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call) and (f := call_form(n.func)) and f[1] not in (".", "super()"):
+            out.add(f[1] or f[0])
+    return out
+
+
 def _shadowed(fn, forms) -> list[str]:
-    """Nombres de llamada (`x()`) o receptores (`x.foo()`) de `fn` que `fn` liga como
-    variable local: parámetro, asignación, bucle, `with`, `except`, def anidada…
+    """Nombres de llamada (`x()`) o receptores (`x.foo()`) de `fn` que se ligan como variable
+    local: parámetro, asignación, bucle, `with`, `except`, def anidada…
     Tapan a la def o al import del archivo con ese nombre (`def eval(cls, arg)` con
     `class arg` en el módulo): GraphQuery no los resuelve por el archivo. Los imports
-    locales no cuentan: van en `local_binds`. Sin flujo, también en anidadas: la unión
-    puede salir mayor, nunca menor."""
+    locales no cuentan: van en `local_binds`.
+    Ámbitos: lo que liga `fn` tapa en toda `fn`; lo que liga una lambda, función anidada o
+    comprensión solo cuenta si ese mismo ámbito lo llama (`lambda x: x()` no tapa la `x`
+    del archivo que `fn` llama fuera). Sin flujo: la unión puede salir mayor, nunca menor."""
     used = {r or n for n, r in forms if r not in (".", "super()")}
     out = set()
-    for n in ast.walk(fn):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
-            x = n.id
-        elif isinstance(n, ast.arg):
-            x = n.arg
-        elif isinstance(n, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and n.name:
-            x = n.name
-        elif isinstance(n, ast.MatchMapping) and n.rest:
-            x = n.rest
-        elif isinstance(n, _DEFS) and n is not fn:
-            x = n.name
-        else:
+    stack = list(ast.iter_child_nodes(fn))
+    while stack:
+        n = stack.pop()
+        if isinstance(n, _SCOPES):
+            if isinstance(n, _DEFS) and n.name in used:
+                out.add(n.name)                  # el nombre de una def anidada es de `fn`
+            # `:=` dentro de una comprensión o de un default liga en el ámbito de fuera
+            out.update(w.target.id for w in ast.walk(n)
+                       if isinstance(w, ast.NamedExpr) and w.target.id in used)
+            inner = _uses(n) & used
+            if inner:
+                out.update(x for m in ast.walk(n) if (x := _bound(m)) in inner)
             continue
+        x = _bound(n)
         if x in used:
             out.add(x)
+        stack.extend(ast.iter_child_nodes(n))
     return sorted(out)
 
 
@@ -1022,7 +1090,7 @@ EXT_LANG = {
     ".go": "go",
     ".rs": "rust",
     ".java": "java",
-    ".rb": "ruby",
+    ".rb": "ruby", ".rake": "ruby", ".gemspec": "ruby", ".ru": "ruby",
     ".c": "c", ".h": "c",
     ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".hxx": "cpp",
     ".cs": "csharp",
@@ -1058,16 +1126,31 @@ LANGUAGES = sorted(set(EXT_LANG.values()))
 def detect_language(file_path: str) -> str:
     suffix = Path(file_path).suffix.lower()
     name = Path(file_path).name.lower()
-    if name in ("dockerfile", "makefile", "gemfile", "rakefile", "cmakelists.txt"):
+    if name in ("gemfile", "rakefile", "guardfile", "podfile", "vagrantfile"):
+        return "ruby"
+    if name in ("dockerfile", "makefile", "cmakelists.txt"):
         return "text"
     return EXT_LANG.get(suffix, "text")
+
+
+def read_source(path: str) -> str:
+    """Texto de un archivo de código. Con BOM (UTF-8 o UTF-16, típico de editores de
+    Windows) se quita o se decodifica: antes un `.py` con BOM daba SyntaxError y uno en
+    UTF-16 UnicodeDecodeError, y el archivo desaparecía del grafo sin aviso."""
+    raw = Path(path).read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16")
+    else:
+        text = raw.decode("utf-8-sig")
+    # read_text traducía \r\n y \r a \n (modo texto): lo mismo, o cambiarían las líneas
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def extract_from_file(path: str, language: str = "python") -> list[Capsule]:
     """Extrae cápsulas de un archivo. Selecciona parser según lenguaje."""
     if language == "image":
         return extract_image_capsule(path)
-    content = Path(path).read_text(encoding="utf-8")
+    content = read_source(path)
     if language == "python":
         return extract_from_python(content, path)
     if language == "text":

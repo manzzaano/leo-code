@@ -48,8 +48,14 @@ def test_watch_detecta_cambios_reales_y_ignora_el_ruido(repo):
         # (3) ruido que NO se indexa: ni .git ni una extensión desconocida despiertan un sync.
         # Antes hay que drenar: el SO emite varios eventos por escritura (created+modified)
         # y los rezagados del paso (2) ensuciarían de nuevo tras el take_dirty.
-        time.sleep(0.6)
-        idx.take_dirty(str(repo))
+        # Hasta 1 s seguido sin eventos (no un tiempo fijo): en la CI de Windows llegaban
+        # rezagados del paso (2) pasados 0,6 s y el test fallaba a veces.
+        quiet_until = time.monotonic() + 1.0
+        deadline = time.monotonic() + 15
+        while time.monotonic() < quiet_until and time.monotonic() < deadline:
+            if idx.take_dirty(str(repo)):
+                quiet_until = time.monotonic() + 1.0
+            time.sleep(0.05)
         (repo / ".git").mkdir()
         (repo / ".git" / "index.py").write_text("x = 1\n", encoding="utf-8")
         (repo / "notas.bin").write_bytes(b"\x00\x01")

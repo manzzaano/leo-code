@@ -24,7 +24,7 @@ from itertools import groupby
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 
-from leo_code.core.parser import call_form
+from leo_code.core.parser import call_form, has_content
 
 
 @dataclass(frozen=True)
@@ -123,8 +123,15 @@ def _pos(c) -> tuple:
     return (c.file_path or "", c.start_line or 0, c.name, c.id)
 
 
+# Símbolo de una ruta de servidor (parser_ts._route_stmt): `GET /api/v2.1/items/:id`. Su
+# `.` y su `:` no son de clase ni de archivo.
+_ROUTE_NAME = re.compile(r"[A-Z]+ /")
+
+
 def _bare(name: str) -> str:
     """Nombre base sin calificador de clase/módulo ni archivo: 'a.py:A.method' → 'method'."""
+    if _ROUTE_NAME.match(name):
+        return name
     if ":" in name:
         name = _split_file(name)[1]
     return name.split(".")[-1]
@@ -133,13 +140,23 @@ def _bare(name: str) -> str:
 def _split_file(name: str) -> tuple[str, str]:
     """`ruta/a.py:nombre` → ("ruta/a.py", "nombre"); sin archivo → ("", name). Acota
     funciones de módulo homónimas, que `Clase.método` no distingue."""
+    if _ROUTE_NAME.match(name):
+        return "", name
     path, sep, sym = name.rpartition(":")
     return (_norm(path), sym) if sep and "." in path and sym else ("", name)
 
 
 def _in_file(c, path: str) -> bool:
-    """¿Está `c` en `path`? Por segmentos completos: `b.py` no casa con `sub/ab.py`."""
+    """¿Está `c` en `path`? Por segmentos completos: `b.py` no casa con `sub/ab.py`.
+    `ruta.*` (import TS/JS, ver parser_ts._imports) es esa ruta con cualquier extensión o
+    su `index`: `./dup2` → dup2.ts, dup2.tsx, dup2/index.ts..."""
     f = _norm(c.file_path)
+    if path.endswith(".*"):
+        stem, (head, _, last) = path[:-2], f.rpartition("/")
+        if "." in last:
+            f = f"{head}/{last.rsplit('.', 1)[0]}" if head else last.rsplit(".", 1)[0]
+        return any(g == s_ or g.endswith("/" + s_) for g in (f,)
+                   for s_ in (stem, stem + "/index"))
     return f == path or f.endswith("/" + path)
 
 
@@ -270,7 +287,7 @@ class _PyScope:
             props = c.properties or {}
             if "bind" in props:
                 self.binds[f][props["bind"][0]] = props["bind"]
-            elif c.type not in _NOT_DEFS and c.content:
+            elif c.type not in _NOT_DEFS and has_content(c):
                 if "class" in props:
                     table = self.stubs if props.get("typing_only") else self.methods
                     mk = f"{f}\0{props['class']}\0{c.name}"
@@ -939,7 +956,7 @@ class GraphQuery:
         if sig.startswith(("from ", "import ")):
             return False
         return c.type in ("function", "class", "method", "model", "endpoint",
-                          "component", "route", "async_function") and bool(c.content)
+                          "component", "route", "async_function") and has_content(c)
 
     def _resolve(self, name: str) -> list:
         """Cápsulas cuyo nombre (cualificado o base) coincide. Prioriza las
@@ -951,6 +968,10 @@ class GraphQuery:
         path, sym = _split_file(name)
         if path:
             out = [c for c in self._resolve(sym) if _in_file(c, path)]
+            if not out and path.endswith(".*"):
+                # import TS/JS de un archivo que no define el nombre (barrel que reexporta,
+                # o no indexado): por nombre, como antes, sin perder el destino
+                out = self._resolve(sym)
             self._resolved[name] = out
             return out
         hits = self.by_name.get(name) or self.by_name.get(_bare(name))
@@ -1069,7 +1090,7 @@ class GraphQuery:
                     # sin forma con ese nombre: arista de refgraph/boundary (llega por nombre)
                     or (not forms and c.id in named)
                     # ref cualificada de refgraph (`ruta.py:nombre`): solo la def de ese archivo
-                    or any(_split_file(q)[1] == name and _in_file(d, _split_file(q)[0])
+                    or any(_split_file(q)[1] == name and any(x.id == d.id for x in self._resolve(q))
                            for q in self._qref.get(c.id, ()))
                     # alias resuelto (`import run as other`): solo si va a ESTA def
                     or any(self._goes_to(c, f, d) for f in allf if f[0] != name)):
@@ -1170,8 +1191,11 @@ class GraphQuery:
             for n in dict.fromkeys(loose):
                 if n in names or not self._edge_ok(c, n):
                     continue
-                groups.append([t for t in self._call_targets(n) if t.type == "method"
-                               or "class" in (t.properties or {}) or _norm(t.file_path) in mods])
+                # cada destino de la familia del que llama: `x.foo()` de Python no va al `foo`
+                # de un método Java solo porque también exista un `foo` en Python
+                groups.append([t for t in self._call_targets(n) if _same_family(c, t) and (
+                    t.type == "method" or "class" in (t.properties or {})
+                    or _norm(t.file_path) in mods)])
         return resolved, groups
 
     def _call_targets(self, name: str) -> list:

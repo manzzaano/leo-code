@@ -70,10 +70,29 @@ def _norm(repo: str) -> str:
     return os.path.normcase(os.path.abspath(repo))
 
 
+# Ajustes LEO_* que cambian lo que responde el proceso del repo: entran en la dirección, así
+# dos sesiones con ajustes distintos no comparten proceso (antes ganaba la primera). Lista
+# CERRADA: la dirección la ven otros usuarios del equipo, y un ajuste con credenciales
+# (LEO_REDIS_URL) se podría adivinar por fuerza bruta a partir de su hash.
+_BEHAVIOUR = ("LEO_SEMANTIC", "LEO_MAX_FILE_KB", "LEO_MAX_WALK_FILES", "LEO_QDRANT_PATH",
+              "LEO_WATCH", "LEO_FAST_START", "LEO_EFFORT", "LEO_VERBOSITY",
+              "LEO_BASELINE_TOKENS", "LEO_CACHE_TTL", "LEO_GUARD_MAX_INDEX_MB",
+              "LEO_GUARD_MAP_EVERY_S", "LEO_GUARD_DEADLINE_S")
+
+
+def _settings() -> str:
+    # una ruta relativa es relativa al cwd de cada sesión: absoluta, para no juntar distintas
+    v = {k: os.environ[k] for k in _BEHAVIOUR if k in os.environ}
+    if v.get("LEO_QDRANT_PATH"):
+        v["LEO_QDRANT_PATH"] = os.path.abspath(v["LEO_QDRANT_PATH"])
+    return "\0".join(f"{k}={x}" for k, x in v.items())
+
+
 def _tag(repo: str) -> str:
     from leo_code import __version__, engine
     # con la versión: tras actualizar, un proceso viejo vivo no atiende a las sesiones nuevas
-    raw = f"{__version__}\0{os.path.normcase(str(engine._CACHE_DIR))}\0{_norm(repo)}"
+    raw = (f"{__version__}\0{os.path.normcase(str(engine._CACHE_DIR))}\0{_norm(repo)}"
+           f"\0{_settings()}")
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:24]
 
 

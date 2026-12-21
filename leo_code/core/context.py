@@ -25,19 +25,21 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
         "aliases", "_depth", "precision_critical", "embedding",
     }
 
-    # Campos objetivo: código (original) + dominio (nuevo)
-    target_keys = {
+    # Campos objetivo: código (original) + dominio (nuevo). Tupla, no set: el orden de un set
+    # de str cambia con la semilla del hash y la salida no era la misma entre ejecuciones.
+    target_keys = (
         # Código
-        "parametros", "lineas_aprox", "lineas", "module", "docstring", "tipo_retorno",
-        "metodos_publicos", "metodos", "hereda_de", "file_path", "path", "importado_por", "confidence",
-        "calls", "imports",
+        "file_path", "path", "module", "docstring", "parametros", "tipo_retorno",
+        "lineas", "lineas_aprox", "hereda_de", "metodos_publicos", "metodos",
+        "calls", "imports", "importado_por", "confidence",
         # Dominio
         "descripcion", "description", "precio", "precio_base", "precio_final",
         "descuento", "descuento_pct", "porcentaje", "valor", "valor_maximo",
         "tipo_condicion", "aplica_a", "requisitos", "restricciones",
         "edad_minima", "edad_maxima", "penalizacion", "penalizacion_max",
         "servicios", "categoria", "segmento", "permanencia",
-    }
+    )
+    target_set = frozenset(target_keys)
 
     for node in nodes:
         name = node.get("name", node.get("id", "?"))
@@ -70,7 +72,7 @@ def serialize_context(nodes: list[dict], edges: list[dict] = None) -> str:
 
         # Any remaining props in properties dict
         for k, v in props_source.items():
-            if v and k not in local_skip and k not in target_keys:
+            if v and k not in local_skip and k not in target_set:
                 v_str = str(v).replace("\n", " ").strip()
                 if len(v_str) > 120:
                     v_str = v_str[:117] + "..."

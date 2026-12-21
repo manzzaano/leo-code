@@ -5,9 +5,20 @@ Para lenguajes sin patterns específicos, usa heurística de indentación.
 """
 
 import re
+from bisect import bisect_right
 from pathlib import Path
 
 from leo_code.core.parser import Capsule, _make_id
+
+# genéricos de Java con dos niveles de anidación: `Map<String, List<Integer>>`, `<T extends Comparable<T>>`
+_JG = r"<(?:[^<>\n]|<(?:[^<>\n]|<[^<>\n]*>)*>)*>"
+# parámetros, también en varias líneas y con anotaciones `@Named("x")`
+_JPARAMS = r"((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?)"   # `cb: (@Sendable (Int) -> Void)?`
+# corchetes anidados de Scala: `def f[F[_]: Monad]`
+_SG = r"\[(?:[^\[\]\n]|\[(?:[^\[\]\n]|\[[^\[\]\n]*\])*\])*\]"
+# nombre de clase que no es palabra de la sintaxis: `foreach (var @interface in xs)`,
+# `foreach ($enum as $v)`, `extension on String`
+_NOTNAME = r"(?!(?:in|as|on|is|of|type|to|extends|implements|where)\b)"
 
 _LANG_PATTERNS: dict[str, dict[str, str]] = {
     "javascript": {
@@ -26,30 +37,49 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "import": r"import\s+(?:\{[^}]*\}|\*\s+as\s+\w+|\w+)\s+from\s+['\"](.+?)['\"]",
     },
     "go": {
-        "function": r"func\s+(?:\(\w+\s+\*?\w+\)\s+)?(\w+)\s*\((.*?)\)",
-        "method": r"func\s+\((\w+)\s+\*?(\w+)\)\s+(\w+)\s*\((.*?)\)",
-        "struct": r"type\s+(\w+)\s+struct\s*\{",
-        "interface": r"type\s+(\w+)\s+interface\s*\{",
+        # genéricos (`func Map[T any]`, `(s *Stack[T])`) y receptor: el tipo del receptor
+        # va como clase del método (`Server.Run` y la función `Run` no son el mismo)
+        "function": r"func\s+(?:\(\s*(?:\w+\s+)?\*?\s*(\w+)(?:\[[^\]]*\])?\s*\)\s*)?(\w+)\s*(?:\[[^\]]*\])?\s*\((.*?)\)",
+        "struct": r"type\s+(\w+)(?:\[[^\]]*\])?\s+struct\s*\{",
+        "interface": r"type\s+(\w+)(?:\[[^\]]*\])?\s+interface\s*\{",
         "import_block": r'import\s+(?:\w+\s+)?["]([^"]+)["]',
     },
     "rust": {
         "function": r"(?:pub(?:\s*\(\s*crate\s*\))?\s+)?fn\s+(\w+)\s*[<(](.*?)[)>]",
         "struct": r"(?:pub\s+)?struct\s+(\w+)(?:<[^>]+>)?",
         "enum": r"(?:pub\s+)?enum\s+(\w+)",
-        "impl": r"impl\s+(?:<[^>]+>\s*)?(\w+)",
+        # `impl fmt::Display for Foo` es de Foo (antes se llamaba `fmt`)
+        "impl": (r"impl\s*(?:<[^{]*?>)?\s+(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?"
+                 r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?|dyn\s+)?(?:[\w]+::)*(\w+|\[[^\]\n]*\]|\([^)\n]*\))"),
+        "mod": r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*\{",
         "trait": r"(?:pub\s+)?trait\s+(\w+)",
         "use": r"use\s+(.+?);",
     },
     "java": {
-        "method": r"(?:public|private|protected)\s+(?:static\s+)?(?:final\s+)?(?:\w+(?:<[^>]+>)?\s+)?(\w+)\s*\((.*?)\)",
+        "method": (r"(?:public|private|protected)\s+(?:(?:static|final|abstract|synchronized|native|default)\s+)*+"
+                   r"(?:" + _JG + r"\s+)?(?:[\w.]+(?:" + _JG + r")?(?:\[\])*\s+)?(\w+)\s*\(" + _JPARAMS + r"\)"),
+        # sin modificador de acceso (paquete): `void bar() {`, `static <T> List<T> of(…)`,
+        # `@Override String toString() {`; parámetros en varias líneas
+        "pkg_method": (r"^[ \t]*(?:@[\w.]+(?:\([^)\n]*\))?[ \t]+)*"
+                       r"(?:(?:static|final|abstract|synchronized|native|default)\s+)*+"
+                       r"(?:" + _JG + r"\s+)?(?!(?:return|new|else|throw|case|yield|package|import|record|class|interface|enum)\b)"
+                       r"[A-Za-z_][\w.]*(?:" + _JG + r")?(?:\[\])*[ \t]+(\w+)\s*\(" + _JPARAMS + r"\)"
+                       r"(?!\s*default\b)(?=[^;{=]*\{)"),
         "class": r"(?:public\s+)?(?:abstract\s+)?class\s+(\w+)",
         "interface": r"(?:public\s+)?interface\s+(\w+)",
+        "enum": r"(?:public\s+)?enum\s+(\w+)",
+        "record": r"(?:public\s+)?record\s+(\w+)\s*\(",
         "import": r"import\s+(.+?);",
     },
     "ruby": {
-        "def": r"def\s+(self\.)?(\w+)(?:\((.*?)\))?",
-        "class": r"class\s+(\w+)(?:\s*<\s*(\w+))?",
-        "module": r"module\s+(\w+)",
+        # `def self.x` / `def Foo.x`, `x?`, `x!`, `x=`: antes el grupo 1 era `self.` (o None)
+        # y casi todos los métodos se perdían (sinatra: 82 de 896)
+        "def": r"^[ \t]*def\s+(?:\w+\.)?(\w+[?!=]?)(?:\s*\((.*?)\))?",
+        # operadores: def ==(o), def [](k), def <=>(o), def -@
+        "op_def": (r"^[ \t]*def\s+(?:\w+\.)?(===?|!=|<=>|=~|!~|\[\]=?|[-+!~]@|<<|>>|<=|>=|\*\*"
+                   r"|[-+*/%<>!~^&|])\s*(?:\((.*?)\))?"),
+        "class": r"^[ \t]*class\s+(?:\w+::)*([A-Z]\w*)(?:\s*<\s*([\w:]+))?",
+        "module": r"^[ \t]*module\s+(?:\w+::)*([A-Z]\w*)",
         "require": r"require\s+['\"](.+?)['\"]",
     },
     "c": {
@@ -61,49 +91,79 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "include": r'#include\s+[<"](.+?)[>"]',
     },
     "csharp": {
-        "method": r"(?:public|private|protected|internal)\s+(?:static\s+)?(?:async\s+)?\w+(?:<[^>]+>)?\s+(\w+)\s*\((.*?)\)",
-        "class": r"(?:public\s+)?class\s+(\w+)",
+        # al inicio de línea: sin `^`, cada `public` de una línea larga reintentaba el resto
+        # (`public ` x 20.000: 5 s)
+        "method": (r"^[ \t]*(?:\[[^\]\n]*\][ \t]*)*(?:(?:public|private|protected|internal|static|async|override|virtual|abstract|sealed"
+                   r"|readonly|partial|extern|new|unsafe)\s+)++"
+                   r"(?!(?:class|struct|interface|record|enum|delegate|event|namespace)\b)"
+                   r"[\w.]+(?:" + _JG + r")?(?:\[[,\s]*\])*\??\s+(\w+)\s*(?:" + _JG + r")?\s*\(" + _JPARAMS + r"\)"),
+        # sin modificador (privado por defecto): `void Foo() {` / `int X() => 1;`
+        "pkg_method": (r"^[ \t]*(?:\[[^\]\n]*\][ \t]*)*"
+                       r"(?!(?:return|new|else|throw|case|yield|await|using|var|class|struct|interface|record"
+                       r"|enum|namespace|delegate|event)\b)"
+                       r"[A-Za-z_][\w.]*(?:" + _JG + r")?(?:\[[,\s]*\])*\??[ \t]+(\w+)\s*(?:" + _JG + r")?\s*\("
+                       + _JPARAMS + r"\)(?=\s*(?:where\b[^{;]*)?(?:\{|=>))"),
+        "class": (r"(?<![@\w])(?:class|struct|interface|enum|record(?:[ \t]+(?:class|struct))?)[ \t]+"
+                  + _NOTNAME + r"(\w+)"),
         "using": r"using\s+([^;]+);",
     },
     "php": {
-        "function": r"function\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)",
+        "function": r"function\s+&?(\w+)\s*\(" + _JPARAMS + r"\)",
+        # `new class(...)` / `new class extends X` es anónima; `Foo::class` no lleva espacio
+        "class": r"(?<!new )(?<![$\w])(?:class|trait|interface|enum)[ \t]+" + _NOTNAME + r"(\w+)",
         "import": r"(?:require(?:_once)?|include(?:_once)?|use)\s+['\x22](.+?)['\x22]",
     },
     "swift": {
-        "function": r"func\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)(?:\s*:\s*\w+)?",
+        "function": r"func\s+(\w+)\s*(?:" + _JG + r")?\s*\(" + _JPARAMS + r"\)",
+        # `class func f(` / `class var x` son miembros de tipo, no una clase
+        "class": (r"\b(?:class|actor|protocol|enum)[ \t]+" + _NOTNAME
+                  + r"(?!(?:func|var|let|subscript|init|override|final|static)\b)(\w+)"),
         "struct": r"struct\s+(\w+)(?:\s*:\s*\w+)?",
+        # `extension Foo` agrupa métodos de Foo: dueño para `Foo.bar`
+        "extension": r"^[ \t]*(?:(?:public|internal|private|fileprivate)[ \t]+)?extension[ \t]+(?:\w+\.)*(\w+)",
         "import": r"import\s+(\w+)",
     },
     "kotlin": {
-        "function": r"fun\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)",
+        # `fun <T> f(`, `fun String.ext(`, `fun List<X>.f(`; parámetros en varias líneas
+        "function": (r"\bfun\s+(?:" + _JG + r"\s*)?(?:[\w.]+(?:" + _JG + r")?\??\.)?(\w+|`[^`\n]+`)\s*\("
+                     + _JPARAMS + r"\)"),
+        "class": r"\b(?:class|interface|object)[ \t]+" + _NOTNAME + r"(\w+)",
         "import": r"import\s+([\w.]+)",
     },
     "scala": {
-        "function": r"def\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)",
+        "function": r"def\s+(\w+)\s*(?:" + _SG + r")?\s*\(" + _JPARAMS + r"\)",
+        "class": r"\b(?:class|trait)[ \t]+" + _NOTNAME + r"(\w+)",
         "object": r"object\s+(\w+)",
         "import": r"import\s+([\w.]+)",
     },
     "dart": {
-        "function": r"(?:Future<\w+>|void|String|int|bool|Widget)\s+(\w+)\s*\((.*?)\)",
-        "class": r"class\s+(\w+)",
+        # cualquier tipo de retorno (`List<int> f(`, `Future<void> g() async`), getters y
+        # constructores con nombre; solo con cuerpo (`{` o `=>`): una llamada acaba en `;`
+        "function": (r"^[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+)*(?:(?:static|external|factory|abstract)\s+)*"
+                     r"(?:(?!(?:return|new|else|throw|await|yield|if|for|while|switch|catch|assert|case)\b)"
+                     r"[\w.$]+(?:" + _JG + r")?\??[ \t]+)?(?:set[ \t]+)?(\w+(?:\.\w+)?)\s*(?:" + _JG + r")?\s*\("
+                     + _JPARAMS + r"\)\s*(?:async\*?|sync\*)?\s*(?:\{|=>)"),
+        # `abstract mixin class X`, `extension type Foo._(…)`; `extension on String` no tiene nombre
+        "class": (r"\b(?:(?:mixin[ \t]+)?class|mixin|enum|extension(?:[ \t]+type)?)[ \t]+"
+                  + _NOTNAME + r"(?!class\b)(\w+)"),
+        "getter": (r"^[ \t]*(?:@\w+[ \t]+)*(?:(?:static|external)[ \t]+)?(?:[\w.$]+(?:" + _JG
+                   + r")?\??[ \t]+)?get[ \t]+(\w+)\s*(?:async\s*)?(?:\{|=>)"),
         "import": r"import\s+['\x22](.+?)['\x22]",
     },
     "lua": {
-        "function": r"function\s+(\w+)\s*\((.*?)\)",
-        "local_function": r"local\s+function\s+(\w+)\s*\((.*?)\)",
-        "module": r"require\s*['\x22](.+?)['\x22]",
+        # `function M.f(` / `function obj:m(` (la API de casi todo módulo) y `M.f = function(`
+        "function": r"^[ \t]*(?:local\s+)?function\s+([\w.:]+)\s*\((.*?)\)",
+        "assign": r"^[ \t]*(?:local\s+)?([\w.:]+)\s*=\s*function\s*\((.*?)\)",
+        "require": r"require\s*\(?\s*['\x22](.+?)['\x22]",
     },
     "r": {
         "function": r"(\w+)\s*<-\s*function\s*\((.*?)\)",
         "import": r"library\((\w+)\)|source\(['\x22](.+?)['\x22]\)",
     },
     "elixir": {
-        "function": r"def\s+(\w+)\s*\((.*?)\)",
-        "module": r"defmodule\s+(\w+)",
+        "function": (r"^[ \t]*(?:def|defp|defmacro|defmacrop|defguard|defguardp|defdelegate)"
+                     r"\s+(\w+[?!]?)(?:\s*\((.*?)\))?"),
+        "module": r"^[ \t]*defmodule\s+([\w.]+)",
         "import": r"(?:import|alias|require)\s+([\w.]+)",
     },
     "haskell": {
@@ -116,8 +176,12 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "import": r"use\s+([\w:]+)",
     },
     "julia": {
-        "function": r"function\s+(\w+)\s*\((.*?)\)",
-        "struct": r"struct\s+(\w+)",
+        # la lista de parámetros puede seguir en otra línea (`function f(a,\n b)`)
+        "function": r"^[ \t]*function\s+([\w.]+!?)\s*(?:\{[^}\n]*\})?\s*\(([^)\n]*)",
+        "short": r"^[ \t]*(\w+!?)\s*\(([^()\n]*)\)\s*=(?![=>])",   # f(x) = x + 1
+        "macro": r"^[ \t]*macro\s+(\w+)\s*\((.*?)\)",
+        "struct": r"^[ \t]*(?:mutable\s+)?struct\s+(\w+)",
+        "module": r"^[ \t]*(?:bare)?module\s+(\w+)",
         "import": r"(?:import|using)\s+([\w.]+)",
     },
     "objectivec": {
@@ -126,13 +190,16 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "import": r'#import\s+[<"](.+?)[>"]',
     },
     "shell": {
-        "function": r"(\w+)\s*\(\s*\)\s*\{",
+        # `f() {`, `function f {` y `function f() {`
+        "function": r"^[ \t]*(?:function\s+([\w:-]+)\s*(?:\(\s*\))?|([\w:-]+)\s*\(\s*\))\s*\{",
         "import": r"(?:source|\.)\s+['\x22]?(.+?)['\x22]?$",
     },
     "sql": {
-        "function": r"CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(\w+)\s*\(?(.*?)\)?",
-        "table": r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)",
-        "view": r"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(\w+)",
+        # sin distinguir mayúsculas y con esquema (`public.foo`: antes se llamaba `public`)
+        "function": (r"(?i)CREATE\s+(?:OR\s+REPLACE\s+)?(?:FUNCTION|PROCEDURE)\s+"
+                     r"(?:[\w\x22]+\.)?\x22?(\w+)\x22?\s*\((.*?)\)"),
+        "table": r"(?i)CREATE\s+(?:(?:GLOBAL\s+|LOCAL\s+)?TEMP(?:ORARY)?\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[\w\x22]+\.)?\x22?(\w+)",
+        "view": r"(?i)CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW\s+(?:[\w\x22]+\.)?\x22?(\w+)",
     },
 }
 
@@ -155,44 +222,190 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
 
     module_name = Path(file_path).stem
     capsules = []
-    seen_lines: set[int] = set()
+    # una definición por línea y clase de símbolo: `class A { void M() {} }` o
+    # `interface I { fun x() }` perdían la clase (o el método) por compartir línea
+    seen_lines: set[tuple[int, bool]] = set()
     lines = content.split("\n")
+    # Lenguajes de llaves: los símbolos, el fin del cuerpo y las llamadas se buscan con
+    # strings y comentarios tapados (mismas posiciones). Antes un `"func Bogus() {"` era una
+    # función y una `{` en un string descuadraba el cuerpo.
+    masked = _mask(content, language) if language in _MASKED_LANGS else None
+    pairs = _brace_pairs(masked) if masked is not None and language in _BRACE_LANGS else None
+    mlines = masked.split("\n") if masked is not None and language in _KW_LANGS | {"sql"} else None
+    if mlines is not None and language != "sql":
+        from leo_code.core.parser_keyword import block_ends
+        kw_index = block_ends(mlines, language)   # una pasada por archivo
+    else:
+        kw_index = None
+    # línea de un offset por bisección: contar "\n" desde el principio en cada símbolo era
+    # cuadrático en archivos con miles de funciones
+    newlines = [m.start() for m in re.finditer("\n", content)]
 
     for ptype, pattern in patterns.items():
-        for match in re.finditer(pattern, content, re.MULTILINE):
-            before = content[:match.start()]
-            lineno = before.count("\n") + 1
+        src = content if (masked is None or ptype in _IMPORT_TYPES) else masked
+        for match in re.finditer(pattern, src, re.MULTILINE):
+            lineno = bisect_right(newlines, match.start() - 1) + 1
 
-            if lineno in seen_lines and ptype not in ("import", "require", "include", "using"):
+            key = (lineno, ptype in _CLASS_PTYPES)
+            if key in seen_lines and ptype not in ("import", "require", "include", "using"):
                 continue
 
             if _is_comment(lines, lineno, language):
                 continue
 
-            seen_lines.add(lineno)
-            cap = _build_capsule(match, ptype, language, file_path, module_name, content, lineno, lines)
+            seen_lines.add(key)
+            cap = _build_capsule(match, ptype, language, file_path, module_name, content, lineno, lines,
+                                 masked, pairs, newlines, mlines, kw_index)
             if cap:
                 capsules.append(cap)
 
+    attach_owner_classes(capsules)
     return capsules
+
+
+_OWNER_TYPES = {"class"}
+_CLASS_PTYPES = {"class", "struct", "interface", "enum", "impl", "trait", "module", "type", "mod",
+                 "record", "table", "view", "extension", "object"}
+
+
+_RUST_MOD = re.compile(r"[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s")
+
+
+def _indent(c: Capsule) -> int:
+    first = (c.content or "").split("\n", 1)[0]
+    return len(first) - len(first.lstrip(" \t"))
+_METHOD_TYPES = {"function", "method"}
+
+
+def attach_owner_classes(caps: list[Capsule]) -> None:
+    """Pone `properties["class"]` a cada función cuyo contenedor más interno es una clase
+    (`Foo.bar` en get_context para TS, Java, Rust, Ruby…; Python y Go ya lo traen). Una
+    función anidada en otra no es método. Orden por inicio: una pasada con pila."""
+    spans = sorted((c for c in caps if c.type in _OWNER_TYPES | _METHOD_TYPES
+                    and c.end_line >= c.start_line),
+                   # en la misma línea, clase y luego método antes que una función interna
+                   key=lambda c: (c.start_line, -c.end_line, c.type not in _OWNER_TYPES,
+                                  c.type != "method"))
+    # un método es miembro directo de su clase: un nivel de sangría más. Más hondo cuelga de
+    # algo que no es cápsula (clase anónima `new X() {`, `object`, `struct` interno) o de una
+    # clase cuyo rango aproximado acabó antes (Ruby): mejor sin clase que con la de fuera
+    step = min((_indent(c) for c in spans if _indent(c) > 0), default=0)
+    stack: list[Capsule] = []
+    for c in spans:
+        while stack and stack[-1].end_line < c.start_line:
+            stack.pop()
+        while stack and stack[-1].end_line < c.end_line:   # rangos aproximados que se cruzan
+            stack.pop()
+        if (c.type in _METHOD_TYPES and stack and stack[-1].type in _OWNER_TYPES
+                and not _RUST_MOD.match(stack[-1].content or "")             # Rust `mod tests`
+                and (not step or _indent(c) == _indent(stack[-1]) + step
+                     or c.start_line == stack[-1].start_line)):   # `class A { void M() {} }`
+            props = c.properties if c.properties is not None else {}
+            if not props.get("class") and "." not in c.name and stack[-1].name != c.name:
+                props["class"] = stack[-1].name
+                c.properties = props
+        stack.append(c)
+
+
+_IMPORT_TYPES = {"import", "require", "include", "using", "use", "import_block"}
+_BRACE_LANGS = {"javascript", "typescript", "go", "rust", "java", "c", "cpp", "csharp",
+                "php", "swift", "kotlin", "scala", "dart", "objectivec", "shell"}
+_KW_LANGS = {"ruby", "lua", "elixir", "julia"}   # bloques que cierran con `end`
+_MASKED_LANGS = _BRACE_LANGS | _KW_LANGS | {"sql"}
+# `fn new` / `fn default` son nombres válidos en Rust, Go, Swift o Kotlin (con su palabra
+# clave delante); en el resto, `new Foo(` o `case x(` los cazaba el patrón suelto
+_KEYWORD_DEF = {"rust", "go", "swift", "kotlin", "scala", "php", "elixir", "julia", "lua"}
+
+
+def _mask(content: str, language: str) -> str:
+    """`content` con strings, comentarios y literales de carácter en espacios (los saltos de
+    línea se quedan): las posiciones y las líneas no cambian."""
+    from leo_code.core.parser_keyword import mask_parts
+    own = mask_parts(language)
+    if own is not None:
+        # relleno \x01, no espacios: `x += 'a' if c` tapado con espacios parecía `x = if c`
+        # (un if que abre bloque); \x01 no es \s ni \w
+        rx = re.compile("|".join(f"(?:{p})" for p in own), re.MULTILINE)
+        return rx.sub(lambda m: re.sub(r"[^\n]", "\x01", m.group(0)), content)
+    # `|\Z`: un `/*` sin cerrar llega al final de una vez (sin, cada `/*` recorría el resto)
+    parts = [r"/\*[\s\S]*?(?:\*/|\Z)"]
+    if language in ("java", "kotlin", "scala", "swift", "dart"):
+        parts.append(r'"""[\s\S]*?(?:"""|\Z)')
+    # sin cerrar llegan al final (`|\Z`): si no, cada apertura recorría el resto del archivo.
+    # Grupos con nombre: en el patrón unido, un `\1` apuntaría al grupo de otra alternativa
+    if language == "rust":
+        parts.append(r'\bb?r(?P<rh>#*)"[\s\S]*?(?:"(?P=rh)|\Z)')          # r#"…"#, br"…"
+    if language == "swift":
+        parts.append(r'(?P<sw>#+)"[\s\S]*?(?:"(?P=sw)|\Z)')               # #"…"#, #"""…"""#
+    if language == "csharp":
+        parts.append(r'\$?@\$?"(?:[^"]|"")*"')                     # @"C:\dir\" con "" dentro
+    if language in ("c", "cpp", "objectivec"):
+        parts.append(r'\b(?:u8|[uUL])?R"(?P<rd>[^(\s"]*)\([\s\S]*?(?:\)(?P=rd)"|\Z)')   # R"(…)"
+    if language == "php":
+        parts.append(r"<<<[ \t]*['\"]?(?P<hd>\w+)['\"]?\r?\n[\s\S]*?(?:\n[ \t]*(?P=hd)\b|\Z)")  # heredoc
+        parts.append(r"#(?!\[)[^\n]*")                               # comentario # (no #[Attr])
+    parts.append(r'"(?:\\.|[^"\\\n])*"')
+    if language in ("go", "javascript", "typescript", "dart"):
+        parts.append(r"`[^`]*`")
+    if language == "php":
+        # en PHP las dos comillas cruzan líneas; la doble primero: `"/ … \'[^\']*\' …/x"` (laravel)
+        # dejaba un `'` suelto que, ya multilínea, se tragaba el método siguiente
+        parts.insert(len(parts) - 1, r'"(?:\\.|[^"\\])*"')
+        parts.append(r"'(?:\\.|[^'\\])*'")
+    elif language in ("dart", "javascript", "typescript"):
+        parts.append(r"'(?:\\.|[^'\\\n])*'")   # strings con comilla simple
+    else:
+        # carácter: 'a', '\n', '{' (no los lifetimes de Rust `'a`)
+        parts.append(r"'(?:\\.|[^'\\\n])'")
+    # el `//` va después de los strings: `"http://x"` es un string, no un comentario
+    parts.append(r"//[^\n]*")
+    rx = re.compile("|".join(f"(?:{p})" for p in parts))
+    return rx.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), content)
 
 
 def _build_capsule(match: re.Match, ptype: str, language: str,
                    file_path: str, module_name: str, content: str,
-                   lineno: int, lines: list[str]) -> Capsule | None:
+                   lineno: int, lines: list[str], masked: str | None = None,
+                   pairs: dict[int, int] | None = None,
+                   newlines: list[int] | None = None,
+                   mlines: list[str] | None = None, kw_index=None) -> Capsule | None:
     groups = match.groups()
+    owner = None
+    if language == "go" and ptype == "function":
+        owner, groups = groups[0], groups[1:]
+    if language == "shell" and ptype == "function":   # `function f {` o `f() {`
+        groups = (groups[0] or groups[1],)
     name = groups[0] if groups else ""
     if not name:
         return None
-    if name in ("if", "for", "while", "switch", "return", "new", "throw", "else", "case", "default"):
+    if language == "elixir":
+        name = name.rstrip(".")   # `alias A.B.{X, Y}`
+    if language in ("lua", "elixir", "julia") and ptype not in _IMPORT_TYPES and re.search(r"[.:]\w", name):
+        # `function M.f` / `obj:m` / `defmodule A.B` / `function Base.show`: nombre y dueño
+        head, name = re.split(r"[.:](?=[^.:]*$)", name, maxsplit=1)
+        if ptype != "module":
+            owner = re.split(r"[.:]", head)[-1]
+    if language == "kotlin" and name.startswith("`"):
+        name = name.strip("`")   # fun `returns 200 when ok`()
+    reserved = {"if", "for", "while", "switch", "return", "throw", "else", "catch"}
+    if language not in _KEYWORD_DEF:
+        reserved |= {"new", "case", "default"}
+    # tras `function`/`fun`/`func` el nombre puede ser cualquiera (PHP `public function catch(`)
+    keyword_named = language in ("php", "kotlin", "swift", "scala") and ptype == "function"
+    if name in reserved and not keyword_named:
         return None
 
-    params = groups[1] if len(groups) > 1 else ""
+    params = (groups[1] if len(groups) > 1 else "") or ""   # grupo opcional: None
+    if "\n" in params:   # parámetros en varias líneas: la firma en una
+        params = re.sub(r"\s+", " ", params).strip()
 
     type_map = {
         "function": "function", "arrow": "function", "method": "function", "def": "function",
+        "pkg_method": "function",
         "class": "class", "struct": "class", "interface": "class",
         "enum": "class", "impl": "class", "trait": "class", "module": "class", "type": "class",
+        "mod": "class", "record": "class", "table": "class", "view": "class",
+        "extension": "class", "getter": "function", "object": "class",
         "import": "module", "require": "module", "use": "module",
         "import_block": "module", "include": "module", "using": "module",
     }
@@ -200,12 +413,47 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
 
     sig = _build_signature(language, ptype, name, params)
 
-    end_lineno = _find_block_end(lines, lineno, language)
-    block_content = "\n".join(lines[lineno - 1:end_lineno])
+    if mlines is not None and language != "sql" and ptype not in _IMPORT_TYPES:
+        from leo_code.core.parser_keyword import block_end
+        end_lineno = block_end(kw_index, mlines, lineno, language)
+        # sin la propia definición (antes contaba como llamada a sí misma)
+        from leo_code.core.parser_keyword import strip_headers
+        # sin cabeceras de definición: `def plain(x)` dentro de una clase no es una llamada
+        body = strip_headers("\n".join(mlines[lineno - 1:end_lineno]), language)
+        calls = [c for c in _find_calls_in_block(body, language) if c != name]
+    elif language == "sql" and masked is not None and ptype not in _IMPORT_TYPES:
+        from leo_code.core.parser_keyword import sql_end
+        end_lineno = sql_end(masked, match.start(), newlines or [], lineno)
+        # líneas partidas una vez por archivo (antes masked.split en cada sentencia: cuadrático)
+        calls = _find_calls_in_block("\n".join((mlines or [])[lineno - 1:end_lineno]), language)
+    elif masked is not None and ptype not in _IMPORT_TYPES:
+        # `type X struct {`: el patrón ya se comió la `{` que abre el cuerpo
+        text = match.group(0)
+        begin = match.start() + text.rfind("{") if text.rstrip().endswith("{") else match.end()
+        expr_eq = language in _EXPR_EQ
+        no_semi = language in _NO_SEMI
+        end_pos = _brace_end(masked, begin, pairs or {}, expr_eq, no_semi)
+        end_lineno = (bisect_right(newlines or [], end_pos - 1) + 1) if end_pos is not None else lineno
+        # llamadas tras la cabecera (antes la propia definición contaba como llamada a sí
+        # misma); un cuerpo sin cerrar llega al final: se mira como mucho 100 KB
+        if end_pos is None:   # sin llaves: las llamadas de la expresión hasta su `;`
+            stop = -_body_open(masked, begin, expr_eq, no_semi) - 1
+            # firma en varias líneas sin cuerpo (`fun f(\n a: Int\n): Int = a`): hasta su fin
+            if ctype == "function":
+                end_lineno = max(lineno, bisect_right(newlines or [], max(stop, match.end()) - 1) + 1)
+        else:
+            stop = end_pos
+        stop = min(max(stop, match.end()), match.end() + 100_000)
+        calls = _find_calls_in_block(masked[match.end():stop], language)
+    else:
+        end_lineno = _find_block_end(lines, lineno, language)
+        calls = None
+    # el contenido se corta a 3000 caracteres: no hace falta unir más líneas que esas
+    block_content = "\n".join(lines[lineno - 1:min(end_lineno, lineno + 3000)])
+    if calls is None:
+        calls = _find_calls_in_block(block_content, language)
     if len(block_content) > 3000:
         block_content = block_content[:3000] + "\n# ... [truncated]"
-
-    calls = _find_calls_in_block(block_content, language)
 
     return Capsule(
         id=_make_id(file_path, lineno, sig),
@@ -217,8 +465,83 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
         properties={
             "lineas": end_lineno - lineno + 1,
             "module": module_name,
+            **({"class": owner} if owner else {}),
         },
     )
+
+
+def _brace_pairs(masked: str) -> dict[int, int]:
+    """`{` -> su `}`, en una pasada por archivo (una llave sin cerrar no hace que cada
+    símbolo recorra el resto del archivo)."""
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    for m in re.finditer(r"[{}]", masked):
+        if m.group() == "{":
+            stack.append(m.start())
+        elif stack:
+            pairs[stack.pop()] = m.start()
+    for i in stack:   # sin cerrar: el cuerpo acaba en su propia línea, no en el final del archivo
+        pairs[i] = i
+    return pairs
+
+
+def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = False,
+               no_semi: bool = False) -> int | None:
+    """Posición de la `}` que cierra el primer `{` desde `pos` (en el texto ya tapado). Un
+    `;` antes de ningún `{` es una declaración sin cuerpo (`double area();`): None."""
+    i = _body_open(masked, pos, expr_eq, no_semi)
+    return None if i < 0 else pairs.get(i, i)
+
+
+# `fun f() = x` / `int F() => x;`: el `=` abre un cuerpo de expresión. En Rust, Go, Java o C
+# un `=` antes del `{` es otra cosa (`where T: Iterator<Item = u8> {`)
+_EXPR_EQ = {"kotlin", "scala", "csharp", "dart", "php", "javascript", "typescript"}
+
+
+_NO_SEMI = {"kotlin", "swift", "scala"}
+_CONT_END = tuple(",(:=>|&+-*/?.")
+_CONT_START = ("{", "->", "=", ":", ".", "where", "throws", "rethrows", "async", "|", "&&", "||", "+", "?")
+
+
+def _decl_continues(masked: str, nl: int) -> bool:
+    """¿La declaración sigue tras el salto de línea `nl`? (lenguajes sin `;`)"""
+    before = masked[:nl].rstrip(" \t\r\x01")
+    if before.endswith(_CONT_END):
+        return True
+    rest = masked[nl + 1:nl + 200].lstrip(" \t\r\n\x01")
+    return rest.startswith(_CONT_START)
+
+
+def _body_open(masked: str, pos: int, expr_eq: bool = False, no_semi: bool = False) -> int:
+    """Posición del `{` que abre el cuerpo tras la cabecera, o -(fin de la declaración)-1 si
+    no tiene cuerpo de llaves. Salta `(...)`, `[...]` (`fn f(x: [T; 3])`); un `;`, un `=`
+    (`fun f() = x`, `=> x;`) o un `}` (método de un protocol) antes del `{` = sin cuerpo."""
+    depth = 0
+    n = min(len(masked), pos + 4000)
+    i = pos
+    while i < n:
+        ch = masked[i]
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch == "{":
+                return i
+            if ch in ";}":
+                return -i - 1
+            if expr_eq and ch == "=" and masked[i + 1:i + 2] != "=":
+                nl = masked.find("\n", i)
+                semi = masked.find(";", i)
+                # `= a +\n    b`: la expresión sigue mientras la línea acabe en operador
+                while nl >= 0 and (semi < 0 or nl < semi) and nl < n and _decl_continues(masked, nl):
+                    nl = masked.find("\n", nl + 1)
+                ends = [x for x in (nl, semi) if x >= 0]
+                return -(min(ends) if ends else len(masked)) - 1
+            if no_semi and ch == "\n" and not _decl_continues(masked, i):
+                return -i - 1   # `func c(…) -> Int` de un protocol: sin cuerpo, acaba aquí
+        i += 1
+    return -pos - 1
 
 
 def _is_comment(lines: list[str], lineno: int, language: str) -> bool:
@@ -274,7 +597,7 @@ def _find_block_end(lines: list[str], start_lineno: int, language: str) -> int:
 
 
 def _find_block_end_brace(lines: list[str], start: int, total: int) -> int:
-    max_scan = min(start - 1 + 200, total)
+    max_scan = min(start - 1 + 20_000, total)   # con 200, un cuerpo largo acababa en start+20
     depth = 1
     for lineno in range(start + 1, max_scan + 1):
         line = lines[lineno - 1]
@@ -325,9 +648,10 @@ def _find_calls_in_block(content: str, language: str) -> list[str]:
         "javascript": r"(\w+)\s*\(",
         "typescript": r"(\w+)\s*\(",
         "go": r"(\w+)\s*\(",
-        "rust": r"(\w+)!\s*\(",
+        "rust": r"(\w+)\s*\(",   # `println!(` no casa (el `!`): las macros no son llamadas
         "java": r"(\w+)\s*\(",
-        "ruby": r"\.(\w+)(?:\s+|\()",
+        # `x.metodo`, `metodo(` y `metodo arg` al empezar la sentencia (Ruby llama sin paréntesis)
+        "ruby": r"(?m)\.(\w+[?!]?)|(\w+[?!]?)\(|^[ \t]*(\w+[?!]?)(?:[ \t]+(?=[\w\x22':@\[])(?!(?:if|unless|while|until|and|or|rescue|then|do)\b)|[ \t]*$)",
         "c": r"(\w+)\s*\(",
         "cpp": r"(\w+)\s*\(",
         "csharp": r"(\w+)\s*\(",
@@ -338,24 +662,46 @@ def _find_calls_in_block(content: str, language: str) -> list[str]:
         "dart": r"(\w+)\s*\(",
         "lua": r"(\w+)\s*\(",
         "r": r"(\w+)\s*\(",
-        "elixir": r"(\w+)\s*\(",
+        "elixir": r"(\w+[?!]?)\s*\(",   # `valid?(`, `push!(`
         "haskell": r"(\w+)\s",
         "perl": r"(\w+)\s*\(",
-        "julia": r"(\w+)\s*\(",
+        "julia": r"(\w+!?)\s*\(",
         "objectivec": r"\[\w+\s+(\w+)",
-        "shell": r"(\w+)\s",
+        # la orden de cada sentencia (antes cualquier palabra seguida de espacio)
+        "shell": r"(?m)(?:^|[;&|({`]|\$\()[ \t]*([A-Za-z_][\w-]*)",
         "sql": r"\bEXEC(?:UTE)?\s+(\w+)|\bCALL\s+(\w+)",
     }
     pattern = call_patterns.get(language, r"(\w+)\s*\(")
     stopwords = {"if", "for", "while", "switch", "return", "new", "throw", "catch",
                  "else", "case", "default", "import", "require", "print", "fmt", "log",
                  "super", "this", "self", "sizeof", "typeof", "void", "println"}
-    calls = set()
+    stopwords |= {"fn", "func", "match", "catch", "synchronized", "elif", "foreach", "using", "pub"}
+    if language == "rust":   # constructores de enum, no funciones
+        stopwords |= {"Some", "Ok", "Err", "Box"}
+    if language == "ruby":
+        stopwords |= {"def", "end", "do", "then", "elsif", "unless", "until", "when", "in", "begin",
+                      "rescue", "ensure", "yield", "not", "and", "or", "class", "module", "puts",
+                      "next", "break", "retry", "redo", "private", "protected", "public", "true",
+                      "false", "nil", "self", "super", "__method__"}
+    if language == "shell":
+        stopwords |= {"then", "fi", "do", "done", "esac", "in", "function", "local", "export",
+                      "declare", "readonly", "echo", "printf", "set", "shift", "true", "false",
+                      "until", "time", "exit", "cd", "test"}
+    if language in ("lua", "elixir", "julia"):
+        stopwords |= {"function", "end", "do", "and", "or", "not", "fn", "when", "elseif", "until"}
+    # en orden de aparición y con tope alto: con `sorted(...)[:10]` una función con 300
+    # llamadas solo guardaba las 10 primeras del alfabeto
+    calls: dict = {}
     for m in re.finditer(pattern, content):
-        name = m.group(1)
-        if name not in stopwords and len(name) >= 2:
-            calls.add(name)
-    return sorted(calls)[:10]
+        gi = next((i for i, g in enumerate(m.groups(), 1) if g), None)   # varios grupos (sql, ruby)
+        if gi is None:
+            continue
+        name = m.group(gi)
+        if m.start(gi) > 0 and content[m.start(gi) - 1] == "@":   # anotación `@Foo(`, no llamada
+            continue
+        if name and name not in stopwords and len(name) >= 2:
+            calls[name] = None
+    return list(calls)[:1000]
 
 
 def _extract_heuristic(content: str, file_path: str, language: str) -> list[Capsule]:

@@ -252,3 +252,116 @@ def test_concurrent_parsing_matches_serial_and_never_falls_back():
         results = list(ex.map(names, range(32)))
     assert all(r == serial for r in results)
     assert not {"ts", "or"} & {n for n, _, _ in serial}
+
+
+ROUTES = """\
+const app = express();
+function list(req, res) { res.json(load()); }
+app.get('/api/users/:id', (req, res) => { res.json(findUser(req.params.id)); });
+app.post(`/api/items`, auth, ctrl.create);
+api.get('/api/x', list);
+app.get('/api/' + v, list);
+"""
+
+
+def test_route_statements_are_symbols_with_their_handlers():
+    """Una ruta Express a nivel de módulo no caía en ninguna cápsula: ni la ruta existía ni
+    su handler tenía llamadores (pasado como valor no es una llamada)."""
+    caps = extract_from_tree_sitter(ROUTES, "server.js", "javascript")
+    names = {c.name for c in caps}
+    assert {"GET /api/users/:id", "POST /api/items"} <= names
+    assert "findUser" in _calls("GET /api/users/:id", caps)
+    assert {"auth", "create"} <= _calls("POST /api/items", caps)
+    # `api.get` suele ser un cliente; una ruta que no es un literal no es un símbolo
+    assert not any(n.startswith("GET /api/x") or n.startswith("GET /api/'") for n in names)
+
+
+def test_a_syntax_error_only_loses_the_broken_declaration():
+    src = ("export function ok1() { return 1; }\n"
+           "function broken( { return ; ;; }}}\n"
+           "export function ok2() { return ok1(); }\n"
+           "class K { m() { ok2(); } }\n")
+    caps = extract_from_tree_sitter(src, "b.ts", "typescript")
+    by = {c.name: c for c in caps}
+    assert {"ok1", "ok2", "K", "m"} <= set(by)
+    assert by["ok2"].start_line == 3 and "ok1" in by["ok2"].calls
+    assert by["m"].start_line == 4
+
+
+IMPORTS = """\
+import { arrow as ar, renamed } from './lib';
+import * as ns from '../shared/y';
+import { helper } from './lib/y.js';
+import Def from './lib/y';
+import { ext } from 'pkg';
+export function main() { ar(); renamed(); ns.helper(); helper(); Def(); ext(); obj.helper(); }
+function each(helper) { helper(); }
+const Page = () => <Ar />;
+"""
+
+
+def test_calls_to_relative_imports_name_their_file_and_undo_aliases():
+    """Con dos `render` en el repo, `import {render} from './dup2'` iba a los dos; y
+    `import {arrow as ar}` dejaba `ar()` sin llegar a `arrow`."""
+    caps = extract_from_tree_sitter(IMPORTS, "/r/src/main.tsx", "typescript")
+    assert _calls("main", caps) == {
+        "/r/src/lib.*:arrow", "/r/src/lib.*:renamed", "/r/shared/y.*:helper",
+        "/r/src/lib/y.*:helper", "helper",            # `obj.helper()` sigue por nombre
+        "Def", "ext"}                                 # default y paquetes: por nombre
+    assert _calls("each", caps) == {"helper"}         # el parámetro tapa el import
+
+
+def test_import_path_matches_extension_and_index():
+    from leo_code.core.graphquery import _in_file
+
+    class C:
+        def __init__(self, f): self.file_path = f
+    assert _in_file(C("/r/src/lib/index.ts"), "/r/src/lib.*")
+    assert _in_file(C(r"C:\r\src\dup2.tsx"), "C:/r/src/dup2.*")
+    assert not _in_file(C("/r/src/dup.ts"), "/r/src/dup2.*")
+    assert not _in_file(C("/r/src/xlib.ts"), "src/lib.*")
+
+
+def test_recovery_does_not_split_inside_literals_and_keeps_decorators():
+    src = ("const t = `\n"
+           "function fake(){ y() }\n"
+           "`;\n"
+           "function broken( { ;; }}}\n"
+           "@Dec()\n"
+           "export class C { m() { ok(); } }\n")
+    caps = extract_from_tree_sitter(src, "b.ts", "typescript")
+    by = {c.name: c for c in caps}
+    assert "fake" not in by
+    assert by["C"].start_line == 5 and "Dec" in by["C"].calls
+    assert by["m"].start_line == 6
+
+
+def test_recovery_cost_is_linear():
+    import time
+    body = "".join(f"function f{i}() {{ return {i}; }}\n" for i in range(3000))
+    src = "function broken( { ;; }}}\n" + "\n" * 50_000 + body
+    t = time.perf_counter()
+    caps = extract_from_tree_sitter(src, "big.ts", "typescript")
+    assert time.perf_counter() - t < 10
+    assert {c.name for c in caps} >= {"f0", "f2999"}
+    assert next(c for c in caps if c.name == "f2999").start_line == 50_002 + 2999
+
+
+def test_rest_param_and_method_param_shadow_an_alias_in_decorators_too():
+    src = ("import { a as b } from './m';\n"
+           "function f1(...b) { b(); }\n"
+           "class K { @b() m(b) {} }\n")
+    caps = extract_from_tree_sitter(src, "x.ts", "typescript")
+    assert _calls("f1", caps) == {"b"}
+    assert _calls("m", caps) == {"b"} and _calls("K", caps) == {"b"}
+
+
+def test_route_symbol_names_are_not_file_or_class_qualified():
+    from leo_code.core.graphquery import GraphQuery, _bare, _split_file
+    name = "GET /api/v2.1/items/:id"
+    assert _bare(name) == name and _split_file(name) == ("", name)
+    caps = extract_from_tree_sitter("app.get('/api/v2.1/items/:id', h);\nfunction h() {}\n",
+                                    "s.ts", "typescript")
+    gq = GraphQuery({c.id: c for c in caps})
+    assert gq.where(name).found and not gq.where("id").found
+    assert [c.name for c in gq.callers_of_def(next(c for c in caps if c.name == "h"))] == [name]

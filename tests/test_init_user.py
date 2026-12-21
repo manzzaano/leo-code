@@ -56,7 +56,7 @@ def test_registra_con_scope_user_e_instala_los_dos_hooks(env):
     assert _init_user(env) == 0
     assert env.calls == [[CLAUDE, "mcp", "add", "--scope", "user", "leo-mcp", "--", *LAUNCH]]
     hooks = _hooks(env)
-    assert hooks["PreToolUse"][0]["matcher"] == "Edit|Write"
+    assert hooks["PreToolUse"][0]["matcher"] == "Edit|Write|MultiEdit"
     assert "leo_code.guard_hook" in hooks["PreToolUse"][0]["hooks"][0]["command"]
     assert hooks["SessionStart"][0]["matcher"] == "startup|resume"
     assert "leo_code.index_hook" in hooks["SessionStart"][0]["hooks"][0]["command"]

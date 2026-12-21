@@ -114,6 +114,26 @@ def _relativize(text: str, repo: str) -> str:
     return text.replace("\\", "/").replace(pref, "")
 
 
+_TEXT_ARGS = ("op", "symbol", "src", "dst", "repo_path", "query", "task_type")
+
+
+def _check_args(args: dict) -> None:
+    """Tipos de los argumentos: un error que dice qué argumento está mal, no un
+    "'int' object has no attribute 'strip'" que el agente no sabe arreglar."""
+    for k in _TEXT_ARGS:
+        if args.get(k) is not None and not isinstance(args[k], str):
+            raise ValueError(f"'{k}' must be a string, got {type(args[k]).__name__}.")
+    b = args.get("budget_tokens")
+    if b is not None and (isinstance(b, bool) or not isinstance(b, int) or b < 0):
+        raise ValueError("'budget_tokens' must be a whole number >= 0 (0 = automatic).")
+
+
+def _short(text: str, n: int = 80) -> str:
+    """Lo que se repite de la entrada en un mensaje: acotado (1 MB de símbolo volvía
+    entero, dos veces, al contexto del agente)."""
+    return text if len(text) <= n else text[:n] + "…"
+
+
 def _repo(args: dict) -> str:
     """repo_path explícito > LEO_REPO > cwd del server, este solo si es un proyecto."""
     rp = (args.get("repo_path") or "").strip()
@@ -126,7 +146,7 @@ def _repo(args: dict) -> str:
                 "indexed. Pass repo_path with the repository root.")
     repo = os.path.abspath(rp)
     if not os.path.isdir(repo):
-        raise ValueError(f"repo_path is not a directory: {repo}")
+        raise ValueError(f"repo_path is not a directory: {_short(repo, 300)}")
     return repo
 
 
@@ -292,10 +312,12 @@ def _known(gq: GraphQuery, s: str) -> bool:
 # Recuperación in-band: símbolo desconocido → candidatos cercanos, para que el
 # siguiente intento del agente sea otra llamada MCP y no una regresión a grep.
 def _not_found(gq: GraphQuery, name: str) -> str:
-    cands = difflib.get_close_matches(name, list(gq.by_name), n=5, cutoff=0.55)
+    cands = (difflib.get_close_matches(name, list(gq.by_name), n=5, cutoff=0.55)
+             if len(name) <= 200 else [])
+    shown = _short(name)
     hint = ("Closest symbols: " + ", ".join(f"`{c}`" for c in cands) + ". Retry graph with one of them."
-            if cands else f'Try get_context("{name}") for a text search.')
-    return (f"Symbol '{name}' is not in the call graph. {hint} "
+            if cands else f'Try get_context("{shown}") for a text search.')
+    return (f"Symbol '{shown}' is not in the call graph. {hint} "
             "(Graph symbols are functions, methods, classes and Python module constants; "
             "class attributes, local variables and inline arrow functions are not.)")
 
@@ -365,9 +387,10 @@ def _who_calls(gq: GraphQuery, symbol: str) -> str:
 
 
 def _graph(args: dict) -> str:
+    _check_args(args)
     op = args.get("op")
     if op not in _NEEDS:
-        raise ValueError(f"Invalid op {op!r}. Use one of: {', '.join(_GRAPH_OPS)}")
+        raise ValueError(f"Invalid op {_short(repr(op))}. Use one of: {', '.join(_GRAPH_OPS)}")
     missing = [k for k in _NEEDS[op] if not str(args.get(k) or "").strip()]
     if missing:
         raise ValueError(f"graph op={op} requires: {', '.join(missing)}")
@@ -417,7 +440,35 @@ def _raw_tokens(path: str) -> int:
         return 0
 
 
+_IDENT = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+_FILE_EXT = re.compile(r"\.(?:py|pyi|[cm]?[jt]sx?|go|rs|java|kt|rb|php|cs|cpp|c|h|hpp|swift|scala|"
+                       r"md|txt|json|toml|ya?ml|ini|cfg|html|css|sql|sh)$", re.IGNORECASE)
+
+
+def _unknown_identifiers(query: str, repo: str) -> list[str]:
+    """Identificadores escritos como tales (`snake_case`, `camelCase`, `A.b`) cuando NINGUNO
+    es un símbolo del índice. Las palabras corrientes y los nombres de archivo no cuentan."""
+    # `A.b` solo con clase en mayúscula (`Model.save`): `e.g.`, `request.META`, `self._x`,
+    # `www.example.com` no nombran un símbolo
+    idents = [t for t in _IDENT.findall(query)
+              if not _FILE_EXT.search(t)
+              and (t[:1].isupper() if "." in t
+                   else ("_" in t.strip("_") or re.search(r"[a-z][A-Z]", t)))]
+    if not idents:
+        return []
+    names: set = set()
+    for c in engine._repo_caps(engine._get_indexer(), repo):
+        names.add(c.name)
+        cls = (c.properties or {}).get("class")
+        if cls:
+            names.add(f"{cls}.{c.name}")
+    found = [t for t in idents if t in names or t.rsplit(".", 1)[-1] in names
+             or t.split(".", 1)[0] in names]
+    return [] if found else list(dict.fromkeys(idents))
+
+
 def _get_context(args: dict) -> str:
+    _check_args(args)
     query = str(args.get("query") or "").strip()
     if not query:
         raise ValueError("get_context requires 'query'.")
@@ -448,7 +499,7 @@ def _get_context(args: dict) -> str:
         ctx = ctx.lstrip("\n")
     if not ctx.strip():
         # Sin esto el agente recibía "0 tokens of code context · Answer from this" en blanco.
-        return (f'[leo-mcp · no symbol matched "{query}" · {result["capsules_total"]:,} symbols indexed]\n'
+        return (f'[leo-mcp · no symbol matched "{_short(query)}" · {result["capsules_total"]:,} symbols indexed]\n'
                 'Name a function, class or file in the query, or find a symbol with graph op=where.')
 
     tok = count_tokens(ctx)
@@ -459,6 +510,10 @@ def _get_context(args: dict) -> str:
               f"{result['capsules_total']:,} symbols indexed]\n"
               "[Extracted from the AST: the relevant symbols with their bodies. Answer from this; "
               "don't re-read these files unless you need exact lines that are missing.]\n\n")
+    missing = _unknown_identifiers(query, repo)
+    if missing:   # sin esto, `frobnicate_widget` daba otros símbolos como si fueran él
+        header += (f"[note: no symbol named {', '.join(f'`{_short(m, 60)}`' for m in missing[:3])} "
+                   "in the index; below is what matches the rest of the query]\n\n")
     sources = ("\n\n[sources already included: " + ", ".join(files) + "]") if files else ""
     footer = ('\n\n[more: get_context("<symbol>") for one symbol · graph for callers, impact, '
               "call paths and untested dependents]")
@@ -471,7 +526,10 @@ def _child_env() -> dict:
     import leo_code
     root = os.path.dirname(os.path.dirname(os.path.abspath(leo_code.__file__)))
     old = os.environ.get("PYTHONPATH")
-    return {**os.environ, "PYTHONPATH": root + (os.pathsep + old if old else "")}
+    env = {**os.environ, "PYTHONPATH": root + (os.pathsep + old if old else "")}
+    if env.get("LEO_QDRANT_PATH"):   # el hijo puede arrancar en otra carpeta
+        env["LEO_QDRANT_PATH"] = os.path.abspath(env["LEO_QDRANT_PATH"])
+    return env
 
 
 class _Worker:

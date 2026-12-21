@@ -13,6 +13,7 @@ import argparse
 import functools
 import json
 import os
+import re
 import platform
 import shutil
 import subprocess
@@ -178,8 +179,14 @@ def cmd_doctor(args) -> int:
     print(f"leo-mcp {__version__} doctor")
     from leo_code import update
     newer = update.refresh(force=True)
-    row("version", None if newer else True,
-        f"{newer} is available - run: {update.update_command()}" if newer else "latest")
+    if newer:
+        row("version", None, f"{newer} is available - run: {update.update_command()}")
+    elif os.getenv("LEO_UPDATE_CHECK") == "0":
+        row("version", None, "not checked (LEO_UPDATE_CHECK=0); `leo-mcp update --check` asks PyPI")
+    elif update.check_failed():
+        row("version", None, "could not reach PyPI (no network or a proxy)")
+    else:
+        row("version", True, "latest")
     py_ok = sys.version_info >= (3, 11)
     row("python", py_ok, f"{platform.python_version()} ({sys.executable})")
     try:
@@ -197,7 +204,9 @@ def cmd_doctor(args) -> int:
     # El watcher decide si cada llamada re-escanea el repo: sin él, en un árbol grande
     # se pagan segundos por llamada. Diagnosticarlo aquí y no en un cuelgue raro.
     repo = os.path.abspath(args.repo)
-    if not engine._WATCH:
+    if not os.path.isdir(repo):
+        pass   # se informa abajo en la fila "repo"; vigilar una ruta que no existe volcaba un traceback
+    elif not engine._WATCH:
         row("watch", None, "off (LEO_WATCH=0) - every call rescans the tree")
     elif engine._get_indexer().watch(repo):
         row("watch", True, "filesystem events - a call with no changes does no rescan")
@@ -208,7 +217,7 @@ def cmd_doctor(args) -> int:
     # "no me avisa" tiene dos causas posibles y ninguna es obvia: el hook no está
     # instalado, o lo está apagado. Que se vea aquí.
     # Vale el settings del repo (init) o el del usuario (init --user).
-    texts = [f.read_text(encoding="utf-8", errors="replace")
+    texts = [f.read_text(encoding="utf-8-sig", errors="replace")
              for f in (Path(repo) / ".claude" / "settings.json", _user_settings()) if f.exists()]
 
     def hook_state(module: str) -> bool | None:
@@ -238,11 +247,14 @@ def cmd_doctor(args) -> int:
         row("guard hook", None, "not installed here (run: leo-mcp init)")
     row("cache", None, str(engine._CACHE_DIR))
     idx_path = engine.repo_index_path(repo)
-    row("repo", None, f"{repo} - " + ("indexed" if idx_path.exists() else "not indexed yet (run: leo-mcp index)"))
+    if not os.path.isdir(repo):
+        row("repo", False, f"not a directory: {repo}")
+    else:
+        row("repo", None, f"{repo} - " + ("indexed" if idx_path.exists() else "not indexed yet (run: leo-mcp index)"))
     if util.find_spec("sentence_transformers") and not engine.SEMANTIC:
         row("note", None, "semantic packages installed but off (set LEO_SEMANTIC=1 to use them)")
 
-    launch = " ".join(_launch())
+    launch = " ".join(f'"{a}"' if " " in a else a for a in _launch())   # C:\Users\Mi Usuario
     print("\nAdd leo-mcp to your agent:")
     print(f"  Claude Code   claude mcp add leo-mcp -- {launch}")
     print("  Claude Code, all repos (writes nothing in them)   leo-mcp init --user")
@@ -285,6 +297,11 @@ def _hook_python_ok(settings_text: str, module: str) -> bool | None:
     return found
 
 
+# MultiEdit también edita: con "Edit|Write" esas ediciones salían sin aviso.
+_GUARD_MATCHER = "Edit|Write|MultiEdit"
+_OLD_MATCHERS = {"Edit|Write"}   # los que instalaban versiones anteriores: se actualizan
+
+
 def _install_hook(target: Path, event: str, matcher: str, module: str) -> int:
     """Añade un hook de leo a un settings.json de Claude Code, sin pisar lo que haya.
     Idempotente; si el intérprete cambió de sitio, re-apunta la entrada existente."""
@@ -301,10 +318,18 @@ def _install_hook(target: Path, event: str, matcher: str, module: str) -> int:
     entries = hooks[event]
     command = _hook_command(module)
     for group in entries:
+        if not isinstance(group, dict) or not isinstance(group.get("hooks", []), list):
+            continue   # una entrada que no entendemos: no es nuestra, y no se toca
         for h in group.get("hooks", []):
-            if module in str(h.get("command", "")):
-                if h.get("command") != command:
+            if isinstance(h, dict) and f"-m {module}" in str(h.get("command", "")):
+                # solo si el grupo es solo de leo: cambiarlo dispararía también hooks ajenos
+                ours = all(isinstance(x, dict) and "-m leo_code." in str(x.get("command", ""))
+                           for x in group.get("hooks", []))
+                stale = ours and group.get("matcher") in _OLD_MATCHERS and group.get("matcher") != matcher
+                if h.get("command") != command or stale:
                     h["command"] = command   # el entorno cambió de sitio: repuntar
+                    if stale:
+                        group["matcher"] = matcher
                     _write_json(target, data)
                     print(f"Updated the leo-mcp {event} hook in {target}")
                     return 0
@@ -321,7 +346,7 @@ def _install_hook(target: Path, event: str, matcher: str, module: str) -> int:
 def _install_guard_hook(root: Path) -> int:
     """Añade el hook PreToolUse al settings.json del proyecto, sin pisar lo que haya."""
     target = root / ".claude" / "settings.json"
-    code = _install_hook(target, "PreToolUse", "Edit|Write", "leo_code.guard_hook")
+    code = _install_hook(target, "PreToolUse", _GUARD_MATCHER, "leo_code.guard_hook")
     if code == 0:
         print("  It warns you before Claude edits a symbol whose dependents have no test, and"
               " stays quiet otherwise. It never blocks an edit. Turn it off with LEO_GUARD_HOOK=0"
@@ -359,8 +384,19 @@ def _read_config(target: Path) -> tuple[dict | None, str | None]:
 
 def _write_json(target: Path, data: dict) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    # ensure_ascii=False: el texto del usuario (año, ruta con ñ) queda como lo escribió
-    target.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    # ensure_ascii=False: el texto del usuario (año, ruta con ñ) queda como lo escribió.
+    # Atómico: un proceso muerto a mitad no deja el settings.json del usuario truncado.
+    # Finales de línea: los que ya tenía el archivo (en Windows salía siempre CRLF).
+    nl = "\n"
+    try:
+        if b"\r\n" in target.read_bytes()[:4096]:
+            nl = "\r\n"
+    except OSError:
+        pass
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline=nl) as f:
+        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.replace(tmp, target)
 
 
 def _user_settings() -> Path:
@@ -405,7 +441,7 @@ def _init_user(args) -> int:
               " then run `leo-mcp init --user` again.")
         return 0
     target = _user_settings()
-    code = _install_hook(target, "PreToolUse", "Edit|Write", "leo_code.guard_hook")
+    code = _install_hook(target, "PreToolUse", _GUARD_MATCHER, "leo_code.guard_hook")
     if code:
         return code
     code = _install_hook(target, "SessionStart", "startup|resume", "leo_code.index_hook")
@@ -416,7 +452,94 @@ def _init_user(args) -> int:
     return code
 
 
+def _remove_hooks(target: Path) -> int:
+    """Quita de un settings.json los hooks de leo (`-m leo_code.`), sin tocar los ajenos.
+    Devuelve cuántos quitó, o -1 si el archivo no se entiende (y no se toca)."""
+    data, err = _read_config(target)
+    if err:
+        print(f"{target}: {err}; not touching it. Remove the leo_code hooks by hand.", file=sys.stderr)
+        return -1
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return 0
+    removed = 0
+    for event in list(hooks):
+        entries = hooks[event]
+        if not isinstance(entries, list):
+            continue
+        kept_groups = []
+        for group in entries:
+            inner = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(inner, list):
+                kept_groups.append(group)
+                continue
+            kept = [h for h in inner if not (isinstance(h, dict) and "-m leo_code." in str(h.get("command", "")))]
+            removed += len(inner) - len(kept)
+            if kept or len(kept) == len(inner):   # un grupo ajeno, aunque esté vacío, se queda
+                group["hooks"] = kept
+                kept_groups.append(group)
+        if kept_groups or not entries:
+            hooks[event] = kept_groups
+        else:
+            del hooks[event]
+    if removed:
+        if not hooks and removed:
+            del data["hooks"]
+        _write_json(target, data)
+        print(f"Removed {removed} leo-mcp hook(s) from {target}")
+    return removed
+
+
+def _remove(args) -> int:
+    """`init --remove`: deshace `init` (antes de desinstalar el paquete: si no, los hooks
+    quedan y fallan en cada edición con ModuleNotFoundError)."""
+    code = 0
+    if getattr(args, "user", False):
+        if _remove_hooks(_user_settings()) < 0:
+            code = 1
+        claude = shutil.which("claude")
+        out = None
+        if claude:
+            try:
+                out = subprocess.run([claude, "mcp", "remove", "--scope", "user", "leo-mcp"],
+                                     capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired):
+                out = None
+        if out is not None and out.returncode == 0:
+            print("Removed leo-mcp from Claude Code (user scope).")
+        elif out is not None and re.search(r"not found|no mcp server|does not exist",
+                                           f"{out.stdout}{out.stderr}", re.I):
+            print("leo-mcp was not registered in Claude Code (user scope).")
+        else:
+            print("Unregister the MCP server by running:\n  claude mcp remove --scope user leo-mcp")
+    else:
+        root = Path(args.repo).resolve()
+        if _remove_hooks(root / ".claude" / "settings.json") < 0:
+            code = 1
+        target, key = {"claude": (root / ".mcp.json", "mcpServers"),
+                       "cursor": (root / ".cursor" / "mcp.json", "mcpServers"),
+                       "opencode": (root / "opencode.json", "mcp")}.get(args.client, (None, None))
+        if target is not None and target.exists():
+            data, err = _read_config(target)
+            if err:
+                print(f"{target}: {err}; not touching it. Remove the leo-mcp entry by hand.", file=sys.stderr)
+                code = 1
+            elif isinstance(data.get(key), dict) and "leo-mcp" in data[key]:
+                del data[key]["leo-mcp"]
+                _write_json(target, data)
+                print(f"Removed leo-mcp from {target}")
+    from leo_code import engine
+    if code:
+        return code   # algo no se pudo quitar: no decir que ya no está configurado
+    print("\nleo-mcp is no longer configured here. To uninstall the package too:\n"
+          "  uv tool uninstall leo-mcp      (or: pip uninstall leo-mcp)\n"
+          f"The index cache can be deleted: {engine._CACHE_DIR}")
+    return code
+
+
 def cmd_init(args) -> int:
+    if getattr(args, "remove", False):
+        return _remove(args)
     if getattr(args, "user", False):
         return _init_user(args)
     root = Path(args.repo).resolve()
@@ -485,6 +608,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="register for your user in Claude Code (all repos), writing nothing in the repo")
     p.add_argument("--no-hook", action="store_true",
                    help="do not install the hooks (Claude Code only)")
+    p.add_argument("--remove", action="store_true",
+                   help="undo init: remove leo-mcp's hooks and MCP entry (with --user, the user-wide ones)."
+                        " Run it before uninstalling the package")
     p.add_argument("repo", nargs="?", default=".")
     p = sub.add_parser("update", help="update leo-mcp to the latest version, however it was installed")
     p.add_argument("--check", action="store_true", help="only say whether a newer version exists")

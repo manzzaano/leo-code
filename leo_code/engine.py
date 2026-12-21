@@ -19,6 +19,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import functools
 import re
 import sys
 import threading
@@ -315,8 +316,12 @@ def prune_cache(now: float | None = None) -> tuple[int, int]:
             if d.is_symlink() or not d.is_dir() or not _REPO_DIR.fullmatch(d.name):
                 continue
             children = list(d.iterdir())
+            if not children:
+                d.rmdir()   # vacía (rmdir no borra nada más): la dejaba el barrido de formatos
+                dirs += 1   # viejos y luego ya no la reconocía; se acumulaban por cientos
+                continue
             if not any(_INDEX_FILE.fullmatch(c.name) or c.name.startswith("guard-map")
-                       or c.name == _LAST_USED for c in children):
+                       or c.name in (_LAST_USED, _ORIGIN) for c in children):
                 continue   # no es una carpeta de índice de leo-mcp: no se toca
             newest = max((c.stat().st_mtime for c in children), default=d.stat().st_mtime)
             gone = _origin_gone(d)
@@ -333,6 +338,10 @@ def prune_cache(now: float | None = None) -> tuple[int, int]:
                         files += 1
                 except OSError:
                     continue
+            rest = {c.name for c in d.iterdir()}
+            if not rest or rest <= {_ORIGIN, _LAST_USED}:   # sin índice ni mapa: nada que guardar
+                shutil.rmtree(d)
+                dirs += 1
         except OSError:
             continue   # otro proceso escribiendo o borrando a la vez: ya se barrerá
     return files, dirs
@@ -502,14 +511,17 @@ def ensure_structural(repo: str) -> dict | None:
         paths = None   # rutas que vio el watcher; None = walk completo
         if last is not None:
             elapsed = time.monotonic() - last
-            if elapsed < _RESYNC_S:
-                return None
             if watching:
+                # Con watcher, mirar lo que vio es gratis: sin esperar _RESYNC_S. Antes, un
+                # agente que editaba y consultaba enseguida leía el grafo anterior durante
+                # 5 s (función renombrada "no está en el grafo", la borrada aún "definida").
                 dirty, seen = idx.take_changes(repo)
                 if elapsed < _MAX_STALE_S:
                     if not dirty:
                         return None
                     paths = seen
+            elif elapsed < _RESYNC_S:
+                return None
         path = repo_index_path(repo)
         t0 = time.perf_counter()
         action = "sync"
@@ -663,19 +675,33 @@ def discriminant_short_words(short_words: set[str], caps: dict) -> set[str]:
     if not short_words:
         return set()
     stems: dict[str, set] = {}
-    for c in caps.values():
-        stem = Path(c.file_path or "").stem.lower()
-        for w in short_words & set(re.split(r"[_\-.]", stem)):
+    for fp in {c.file_path for c in caps.values()}:   # por archivo, no por símbolo
+        stem, parts = _stem_parts(fp)
+        for w in short_words & parts:
             stems.setdefault(w, set()).add(stem)
     return {w for w in short_words if 0 < len(stems.get(w, ())) <= _SHORT_MAX_FILES}
 
 
-def _name_parts(name: str) -> set[str]:
+@functools.lru_cache(maxsize=16384)
+def _stem_parts(file_path: str | None) -> tuple[str, frozenset]:
+    """(stem en minúsculas, sus partes): con caché. Path(...).stem en cada símbolo de cada
+    consulta eran ~300k llamadas y la mitad del tiempo de get_context en django."""
+    stem = Path(file_path or "").stem.lower()
+    return stem, frozenset(re.split(r"[_\-.]", stem))
+
+
+@functools.lru_cache(maxsize=16384)
+def _stem(file_path: str | None) -> str:
+    return Path(file_path or "").stem
+
+
+@functools.lru_cache(maxsize=65536)
+def _name_parts(name: str) -> frozenset[str]:
     """Partes de un símbolo: snake_case y camelCase ('CVMorpher' → {cv, morpher})."""
     out = set()
     for chunk in re.split(r"[_\-.]", name or ""):
         out.update(p.lower() for p in re.findall(r"[A-Z]+(?![a-z])|[A-Z][a-z]*|[a-z]+|\d+", chunk))
-    return out
+    return frozenset(out)
 
 
 # Sin cuerpo que mostrar: imports, cabeceras de archivo y campos de dataclass.
@@ -803,10 +829,15 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     # ruta DENTRO del repo, para casar palabras de la pregunta: con la absoluta, «data»
     # casaba con todo lo que viva bajo C:/Users/…/AppData (y «code» con todo leo-code)
     rel: dict[str, str] = {}
+    by_file: dict[str, str | None] = {}   # abspath una vez por archivo, no por símbolo
     for k, v in all_caps.items():
-        p = os.path.abspath(v.file_path)
-        if p.startswith(repo_prefix) or p == repo:
-            rel[k] = p[len(repo_prefix):].lower().replace("\\", "/")
+        r = by_file.get(v.file_path, "")
+        if r == "":
+            p = os.path.abspath(v.file_path)
+            r = by_file[v.file_path] = (p[len(repo_prefix):].lower().replace("\\", "/")
+                                        if p.startswith(repo_prefix) or p == repo else None)
+        if r is not None:
+            rel[k] = r
     caps = {k: all_caps[k] for k in rel}
     vs = _get_vector_store(repo)
 
@@ -861,13 +892,12 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
 
     # Detect files named explicitly in query (e.g. "pipeline.py" → all capsules from that file)
     specific_file_paths: set[str] = set()
-    for c in caps.values():
-        stem = Path(c.file_path).stem.lower()
+    for fp in {c.file_path for c in caps.values()}:
+        stem, parts = _stem_parts(fp)
         if stem.startswith("__"):
             continue  # "init" no nombra los __init__.py (sin esto, la query de `leo-mcp init` traía 5)
-        parts = set(re.split(r"[_\-.]", stem))
         if any(w == stem or w == stem.replace("_", "") for w in rest_words) or (rest_short & parts):
-            specific_file_paths.add(c.file_path)
+            specific_file_paths.add(fp)
     specific_file_paths |= {c.file_path for k, c in caps.items() if rel[k] in path_files}
 
     specific_match: list = []  # ALL capsules from explicitly-named files (highest priority)
@@ -890,13 +920,32 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     # el corte a 5 de abajo: `CanActivate` (interface) no debe perder frente a N `canActivate`
     # y el identificador escrito tal cual va antes de sus partes: «delete_file» se expande a
     # «delete», y los N `delete` de django lo echaban del corte (medido: 19/40 → 40/40)
-    named.sort(key=lambda c: (not _written_identifier(c.name.split(".")[-1], query),
+    # `Model.save` / `QuerySet.filter` escritos así nombran ESE método: antes iba por el nombre
+    # base y con los N `save` de django el corte a 5 echaba el pedido; y la clase `QuerySet`
+    # (también nombrada) se comía el cuerpo y el `filter` pedido no salía.
+    dotted = set(re.findall(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", query))
+    owners = {d.rsplit(".", 1)[0].rsplit(".", 1)[-1] for d in dotted}
+
+    def _dotted_rank(c) -> int:
+        props = c.properties or {}
+        full = (f"{props['class']}.{c.name}" if props.get("class") and "." not in c.name else c.name)
+        if any(full == d or full.endswith("." + d) or d.endswith("." + full) and "." in full
+               for d in dotted):
+            return 0
+        return 2 if c.name in owners else 1
+    ranks = {c.id: _dotted_rank(c) for c in named} if dotted else {}
+    if 0 not in ranks.values():   # el método pedido no está (`Model.objects`): la clase manda
+        ranks = {}
+    named.sort(key=lambda c: (ranks.get(c.id, 1),
+                              not _written_identifier(c.name.split(".")[-1], query),
                               c.name.split(".")[-1] not in query))
     loose_match.sort(key=lambda c: (_demoted(c, query_parts),
-                                    -len(query_parts & set(code_tokens(f"{c.name} {Path(c.file_path).stem}")))))
+                                    -len(query_parts & set(code_tokens(f"{c.name} {_stem(c.file_path)}")))))
     specific_match.sort(
         key=lambda c: (
             -_dir_priority(c),
+            # `Options.add_field` con options.py nombrado por la palabra: ese método primero
+            0 if dotted and _dotted_rank(c) == 0 else 1,
             # El símbolo nombrado explícitamente lidera, AUNQUE sea método: si no,
             # la clase contenedora se come el slot de cuerpo y el símbolo
             # preguntado desaparece del contexto (recall = precisión perdida).
@@ -919,6 +968,9 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     named = named[:5]   # named sale de loose_match: nunca está en specific_match
     written = [c for c in named if _written_identifier(c.name.split(".")[-1], query)]
     exact = written + specific_match[:20] + [c for c in named if c not in written]
+    if dotted:   # `Options.add_field`: ese método delante aunque venga del archivo nombrado
+        hit = [c for c in exact if _dotted_rank(c) == 0][:1]
+        exact = hit + [c for c in exact if c not in hit]
     exact_ids = {c.id for c in exact}
     loose_match = [c for c in loose_match if c.id not in exact_ids][:15]
     # Directorio nombrado: sus símbolos entran como canal propio (los que comparten palabras con
@@ -927,7 +979,7 @@ def compute_context(repo: str, query: str, task_type_in: str = "auto",
     if path_dirs:
         dir_match = [c for k, c in caps.items() if _in_dir(k) and c.id not in exact_ids]
         dir_match.sort(key=lambda c: (c.type in _NO_BODY, -len(query_parts & set(
-            code_tokens(f"{c.name} {Path(c.file_path).stem}")))))
+            code_tokens(f"{c.name} {_stem(c.file_path)}")))))
         dir_match = dir_match[:30]
 
     # Fast start: cargar el encoder cuesta ~9s por proceso. Con el encoder frío,

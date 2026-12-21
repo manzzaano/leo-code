@@ -157,12 +157,19 @@ def check_e(repos):
     # Sin esto, una pasada completa del GC cae o no dentro del tramo según la basura que
     # dejó lo anterior: ordenar las cápsulas (74k tuplas temporales) subió django de 19,8
     # a 26,1 µs en CI sin añadir trabajo (con colecta previa, 14,3 vs 15,0 µs: igual).
-    gc.collect()
-    t0 = time.perf_counter()
-    caps = {c.id: c for c in engine._repo_caps(idx, os.path.abspath(repo))}
-    link_http_edges(caps)
-    gq = GraphQuery(caps)
-    per_symbol = (time.perf_counter() - t0) / max(n, 1) * 1e6
+    # La mejor de 3: en CI el mismo código dio 14,4 y 22,9 µs (21/12) por ruido de la
+    # máquina; el mínimo es lo que cuesta el código. La caché HTTP de cada cápsula se vacía
+    # en cada vuelta para medir siempre en frío.
+    per_symbol = float("inf")
+    for _ in range(3):
+        for c in idx.get_capsules().values():
+            c._http_scan = None
+        gc.collect()
+        t0 = time.perf_counter()
+        caps = {c.id: c for c in engine._repo_caps(idx, os.path.abspath(repo))}
+        link_http_edges(caps)
+        gq = GraphQuery(caps)
+        per_symbol = min(per_symbol, (time.perf_counter() - t0) / max(n, 1) * 1e6)
 
     # (e2) Lo que paga de verdad cada edición: rehacer el grafo tras re-parsear UN archivo
     # (el de más símbolos) como lo hace `mcp_server._repo_graph`: sync sustituye sus
@@ -194,6 +201,8 @@ def check_e(repos):
     # cachés frías) dominan y el µs/símbolo sale alto sin que nada vaya mal. Medido:
     # 19 µs/símbolo con 2,5k símbolos y 4,5 µs con 300k. Lo que el gate persigue es una
     # regresión de COMPLEJIDAD, así que el límite lleva un término fijo.
+    # 21/12: con el código de los símbolos comprimido (umbral 1024) CI midió 14,4 µs en
+    # django; con umbral 256 había dado 26,1 una vez. El límite sigue en 24.
     budget = 24 + 40_000 / max(n, 1)
     # (e2): 1,4-1,5 µs en local con update (antes, GraphQuery desde cero: 7,0-7,8). El
     # límite absoluto solo frena desastres; lo que caza perder la caché HTTP (~+6 µs) es la
@@ -264,7 +273,10 @@ def check_f(repos):
     """
     repo = os.path.abspath(max(repos, key=lambda r: sum(1 for _ in Path(r).rglob("*.py"))))
     peaks = []
-    with tempfile.TemporaryDirectory() as cache:
+    # ignore_cleanup_errors: en Windows el antivirus o el indexador de búsqueda retienen un
+    # momento el index.json.gz recién escrito y el rmtree fallaba con WinError 32 aunque el
+    # hijo ya hubiera salido (falló así en CI una vez, sin relación con el cambio)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as cache:
         for _ in ("frío", "caliente"):
             out = subprocess.run([sys.executable, __file__, "--mem-child", repo, cache],
                                  capture_output=True, text=True, timeout=1800)

@@ -1,0 +1,69 @@
+"""Cada método sabe su clase (`Foo.bar` en get_context) en TS, Java, Rust y Ruby, y Java
+ve los métodos sin modificador de acceso (gson: 133 que se perdían, como `doPeek`)."""
+from leo_code.core.parser import extract_from_file, detect_language
+
+
+def _caps(tmp_path, name, src):
+    p = tmp_path / name
+    p.write_text(src, encoding="utf-8")
+    r = extract_from_file(str(p), detect_language(str(p)))
+    r = r[0] if isinstance(r, tuple) else r
+    return {(c.type, c.name): (c.properties or {}).get("class") for c in r}
+
+
+def test_ts_method_has_class_but_inner_function_not(tmp_path):
+    caps = _caps(tmp_path, "a.ts", "export class Foo {\n  bar(x: number) { const f = () => 1; return x }\n"
+                                    "  static baz() {}\n}\nfunction free() {}\n")
+    assert caps[("method", "bar")] == "Foo" and caps[("method", "baz")] == "Foo"
+    assert caps[("function", "f")] is None and caps[("function", "free")] is None
+
+
+def test_java_package_private_methods_and_record(tmp_path):
+    caps = _caps(tmp_path, "A.java", "class Foo {\n  void bar() {\n    return foo(x);\n  }\n"
+                                     "  static <T> List<T> of(T a) {\n    String s = g(a);\n  }\n"
+                                     "  record R(int a) {}\n}\n")
+    assert caps[("function", "bar")] == "Foo" and caps[("function", "of")] == "Foo"
+    assert ("class", "R") in caps and ("function", "foo") not in caps and ("function", "g") not in caps
+
+
+def test_rust_and_ruby_methods_have_class(tmp_path):
+    assert _caps(tmp_path, "a.rs", "struct Foo;\nimpl Foo {\n  fn bar(&self) {}\n}\nfn free() {}\n") \
+        == {("function", "bar"): "Foo", ("function", "free"): None, ("class", "Foo"): None}
+    assert _caps(tmp_path, "a.rb", "class Foo\n  def bar\n  end\nend\n")[("function", "bar")] == "Foo"
+
+
+def test_owner_class_review_cases(tmp_path):
+    java = _caps(tmp_path, "B.java", "class Outer {\n    static final Comparator<String> CMP = new Comparator<String>() {\n"
+                 "        public int compare(String a, String b) {\n            return 0;\n        }\n    };\n"
+                 "    void ok() {\n    }\n}\n")
+    assert java[("function", "compare")] is None and java[("function", "ok")] == "Outer"
+    assert ("function", "alternate") not in _caps(tmp_path, "S.java",
+                                                   "@interface S {\n    String[] alternate() default {};\n}\n")
+    rs = _caps(tmp_path, "b.rs", "struct Foo;\nimpl<'a> Iterator for &'a Foo {\n    fn next(&mut self) {}\n}\n"
+               "mod tests {\n    fn t() {}\n}\n")
+    assert rs[("function", "next")] == "Foo" and rs[("function", "t")] is None
+    rb = _caps(tmp_path, "b.rb", "module Sinatra\n  module Helpers\n    def error\n    end\n  end\nend\n")
+    assert rb[("function", "error")] == "Helpers"
+
+
+def test_loose_call_does_not_cross_languages():
+    from leo_code.core.graphquery import GraphQuery
+    from leo_code.core.parser_generic import extract_generic
+    from leo_code.core.parser import extract_from_python
+    py = extract_from_python("def foo():\n    pass\n\ndef caller(x):\n    x.foo()\n", "a.py")
+    java = extract_generic("class J {\n    void foo() {\n    }\n}\n", "J.java", "java")
+    gq = GraphQuery({c.id: c for c in py + java})
+    caller = next(c for c in py if c.name == "caller")
+    _, groups = gq._hop_groups(caller, strict=True)
+    assert all(t.language == "python" for g in groups for t in g)
+
+
+def test_java_generics_annotations_and_multiline_params(tmp_path):
+    caps = _caps(tmp_path, "G.java", "class A {\n    Map<String, List<Integer>> nested(int a) {\n        return null;\n    }\n"
+                 "    <T extends Comparable<T>> T gen(T a) {\n        return a;\n    }\n"
+                 "    @Override String toString() {\n        return \"\";\n    }\n"
+                 "    public <T> TypeAdapter<T> create(Gson gson,\n            TypeToken<T> type) {\n        return null;\n    }\n"
+                 "    String s = call(a, b);\n}\n")
+    for name in ("nested", "gen", "toString", "create"):
+        assert caps[("function", name)] == "A", name
+    assert ("function", "call") not in caps

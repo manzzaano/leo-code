@@ -61,8 +61,9 @@ jobs:
           esac; }
           for slug in ${{ matrix.repos }}; do
             d="/tmp/${slug#*/}"; sha=$(pin "$slug")
-            git init -q "$d" && git -C "$d" fetch -q --depth 1 "https://github.com/$slug.git" "$sha" \
-              && git -C "$d" checkout -q FETCH_HEAD
+            git init -q "$d" || exit 1
+            git -C "$d" fetch -q --depth 1 "https://github.com/$slug.git" "$sha" || exit 1
+            git -C "$d" checkout -q FETCH_HEAD || exit 1
           done
       - name: ${{ matrix.name }}
         env:

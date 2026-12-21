@@ -181,7 +181,7 @@ def test_init_instala_el_hook_y_es_idempotente(tmp_path, capsys):
     assert _init(tmp_path) == 0
     settings = tmp_path / ".claude" / "settings.json"
     groups = json.loads(settings.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-    assert len(groups) == 1 and groups[0]["matcher"] == "Edit|Write"
+    assert len(groups) == 1 and groups[0]["matcher"] == "Edit|Write|MultiEdit"
     assert "leo_code.guard_hook" in groups[0]["hooks"][0]["command"]
     assert sys.executable.split(os.sep)[-1] in groups[0]["hooks"][0]["command"], \
         "debe apuntar a este intérprete, no a un python del PATH ni a npx"
@@ -317,3 +317,45 @@ def test_hook_command_real_corre_en_bash(tmp_path):
                        env={**os.environ, "PYTHONPATH": str(ROOT)})
     assert p.returncode == 0, p.stderr[-300:]
 
+
+
+def test_multiedit_tambien_avisa(repo):
+    p = _payload("MultiEdit", repo / "core.py", repo)
+    p["tool_input"]["edits"] = [{"old_string": "    return 1", "new_string": "    return 2"}]
+    out = _run_in_process(p)
+    assert out is not None and "lonely_writer" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_old_string_que_no_esta_en_el_archivo_calla(repo):
+    """El Edit va a fallar: avisar del símbolo mayor del archivo señalaba a otro."""
+    assert _run_in_process(_payload("Edit", repo / "core.py", repo, old="no está aquí")) is None
+
+
+def test_init_actualiza_el_matcher_de_versiones_anteriores(tmp_path):
+    from leo_code import cli
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Edit|Write", "hooks": [
+        {"type": "command", "command": cli._hook_command("leo_code.guard_hook")}]}]}}), encoding="utf-8")
+    assert _init(tmp_path) == 0
+    groups = json.loads(settings.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert len(groups) == 1 and groups[0]["matcher"] == "Edit|Write|MultiEdit"
+
+
+def test_old_string_con_crlf_en_archivo_crlf_avisa(repo):
+    core = repo / "core.py"
+    core.write_bytes(core.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    p = _payload("Edit", core, repo, old="def get_session():\r\n    return 1")
+    assert guard_hook._surely_absent(core, "def get_session():\r\n    return 1") is False
+
+
+def test_init_no_cambia_el_matcher_de_un_grupo_con_hooks_ajenos(tmp_path):
+    from leo_code import cli
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Edit|Write", "hooks": [
+        {"type": "command", "command": "python other.py"},
+        {"type": "command", "command": cli._hook_command("leo_code.guard_hook")}]}]}}), encoding="utf-8")
+    assert _init(tmp_path) == 0
+    groups = json.loads(settings.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    assert groups[0]["matcher"] == "Edit|Write"
