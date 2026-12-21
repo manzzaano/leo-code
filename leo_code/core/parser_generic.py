@@ -397,13 +397,18 @@ def _mask(content: str, language: str) -> str:
         parts.append(r'\$?@\$?"(?:[^"]|"")*"')                     # @"C:\dir\" con "" dentro
     # interpolación con strings dentro: "a ${if (b) "}" else "c"} d" (Kotlin, Dart, Scala) o
     # "a \(d["}"]) b" (Swift); el `"` interior cerraba el string y la `}` descuadraba el cuerpo
-    _inner = r'(?:[^{}()"\'\n]|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|\{[^{}\n]*\}|\([^()\n]*\))*'
+    # Un nivel de llaves o paréntesis dentro, con sus strings (`${m.map { "}" }}`). Sin cerrar,
+    # el string acaba en su línea: si no, cada `"` de una línea larga la recorría entera
+    _str = r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
+    _inner = (r'(?:[^{}()"\'\n]|' + _str + r'|\{(?:[^{}"\'\n]|' + _str + r')*\}'
+              r'|\((?:[^()"\'\n]|' + _str + r')*\))*')
+    _eol = r'(?:"|\\?(?=\n|\Z))'   # también con una `\` suelta al final de la línea
     if language in ("kotlin", "dart", "scala"):
-        parts.append(r'"(?:\\.|\$\{' + _inner + r'\}|[^"\\\n])*"')
+        parts.append(r'"(?:\\.|\$\{' + _inner + r'\}|[^"\\\n])*' + _eol)
         if language == "dart":
-            parts.append(r"'(?:\\.|\$\{" + _inner + r"\}|[^'\\\n])*'")
+            parts.append(r"'(?:\\.|\$\{" + _inner + r"\}|[^'\\\n])*(?:'|\\?(?=\n|\Z))")
     if language == "swift":
-        parts.append(r'"(?:\\\(' + _inner + r'\)|\\.|[^"\\\n])*"')
+        parts.append(r'"(?:\\\(' + _inner + r'\)|\\.|[^"\\\n])*' + _eol)
     if language in ("c", "cpp", "objectivec"):
         parts.append(r'\b(?:u8|[uUL])?R"(?P<rd>[^(\s"]*)\([\s\S]*?(?:\)(?P=rd)"|\Z)')   # R"(…)"
     if language == "php":
@@ -555,7 +560,22 @@ def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = Fal
     """Posición de la `}` que cierra el primer `{` desde `pos` (en el texto ya tapado). Un
     `;` antes de ningún `{` es una declaración sin cuerpo (`double area();`): None."""
     i = _body_open(masked, pos, expr_eq, no_semi)
-    return None if i < 0 else pairs.get(i, i)
+    if i < 0:
+        return None
+    close = pairs.get(i, i)
+    if expr_eq:
+        # `= if (a) {…} else {…}`, `= try {…} catch (e) {…}`, `= a.b {…}.d {…}`: la expresión
+        # sigue tras la `}` (antes el cuerpo acababa en la primera)
+        while m := _EXPR_CHAIN.match(masked, close + 1):
+            eol = masked.find("\n", m.end())
+            j = masked.find("{", m.end(), eol if eol >= 0 else len(masked))
+            if j < 0 or pairs.get(j, j) <= close:
+                break
+            close = pairs.get(j, j)
+    return close
+
+
+_EXPR_CHAIN = re.compile(r"\s*(?:(?:else|catch|finally)\b|\??\.\w)")
 
 
 # `fun f() = x` / `int F() => x;`: el `=` abre un cuerpo de expresión. En Rust, Go, Java o C

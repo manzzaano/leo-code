@@ -125,3 +125,24 @@ def test_masking_is_linear_on_unclosed_nested_comments():
     _mask("/* " + "a /* b " * 50000, "rust")   # antes: 85 s
     _mask('"' + "${" * 50000, "kotlin")
     assert time.perf_counter() - t < 5
+
+
+def test_review_b5390d8_interpolated_lambdas_chains_and_unclosed_strings():
+    import time
+    from leo_code.core.parser_generic import extract_generic, _mask
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    kt = spans('class A {\n fun f() {\n  val a = "${m.map { "}" }}"\n  gone()\n }\n fun h() { ione() }\n}\n', "kotlin")
+    assert kt["f"] == (2, 5, ["gone"]) and kt["h"] == (6, 6, ["ione"])
+    sw = spans('class A {\n func f() {\n  let a = "\\(x.map { "}" })"\n  gone()\n }\n}\n', "swift")
+    assert sw["f"] == (2, 5, ["gone"])
+    for src in ("fun f() = if (a) {\n bone()\n} else {\n cone()\n}\nfun z() { yone() }\n",
+                "fun f() = a.b {\n bone()\n}.d {\n cone()\n}\nfun z() { yone() }\n",
+                "fun f() = try {\n bone()\n} catch (e: E) {\n cone()\n}\nfun z() { yone() }\n"):
+        k = spans(src, "kotlin")
+        assert k["f"] == (1, 5, ["bone", "cone"]) and k["z"] == (6, 6, ["yone"]), src
+    t = time.perf_counter()
+    for lang in ("kotlin", "swift", "dart"):
+        _mask('"\\' * 20000, lang)
+        _mask('"${' + '"\\' * 20000, lang)
+    assert time.perf_counter() - t < 3   # antes: 44 s
