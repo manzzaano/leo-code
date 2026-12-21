@@ -70,10 +70,25 @@ def _norm(repo: str) -> str:
     return os.path.normcase(os.path.abspath(repo))
 
 
+# Ajustes LEO_* que no cambian lo que responde el proceso del repo (son del servidor de la
+# sesión o de los hooks). Cualquier otro (LEO_SEMANTIC, LEO_MAX_FILE_KB...) entra en la
+# dirección: dos sesiones con ajustes distintos no comparten proceso, y no gana la primera.
+_SESSION_ONLY = frozenset({
+    "LEO_REPO", "LEO_WORKER", "LEO_LOG_LEVEL", "LEO_UPDATE_CHECK", "LEO_SESSION_HINT",
+    "LEO_GUARD_HOOK", "LEO_INDEX_HOOK", "LEO_MCP_FROM", "LEO_CALL_TIMEOUT_S", "LEO_CACHE_DIR",
+})
+
+
+def _settings() -> str:
+    return "\0".join(f"{k}={v}" for k, v in sorted(os.environ.items())
+                     if k.startswith("LEO_") and k not in _SESSION_ONLY)
+
+
 def _tag(repo: str) -> str:
     from leo_code import __version__, engine
     # con la versión: tras actualizar, un proceso viejo vivo no atiende a las sesiones nuevas
-    raw = f"{__version__}\0{os.path.normcase(str(engine._CACHE_DIR))}\0{_norm(repo)}"
+    raw = (f"{__version__}\0{os.path.normcase(str(engine._CACHE_DIR))}\0{_norm(repo)}"
+           f"\0{_settings()}")
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:24]
 
 
