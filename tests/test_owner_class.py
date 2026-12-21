@@ -67,3 +67,39 @@ def test_java_generics_annotations_and_multiline_params(tmp_path):
     for name in ("nested", "gen", "toString", "create"):
         assert caps[("function", name)] == "A", name
     assert ("function", "call") not in caps
+
+
+def test_class_calls_exclude_its_methods(tmp_path):
+    from leo_code.core.parser_generic import extract_generic
+    for src, lang in [("class A {\n  int x = init();\n  void m() {\n    peek();\n  }\n}\n", "java"),
+                      ("class A\n  X = init()\n  def m\n    peek()\n  end\nend\n", "ruby")]:
+        by = {c.name: c for c in extract_generic(src, "a", lang)}
+        assert by["A"].calls == ["init"] and by["m"].calls == ["peek"], lang
+
+
+def test_class_calls_mask_member_columns_and_nested_classes():
+    from leo_code.core.parser_generic import extract_generic
+    by = lambda src, lang: {c.name: c for c in extract_generic(src, "a", lang)}
+    # en la misma línea que un método, lo de después sigue siendo de la clase
+    a = by("class A {\n  int x = initx();\n  void m() { fone(); } int y = gone();\n}\n", "java")
+    assert a["A"].calls == ["initx", "gone"] and a["m"].calls == ["fone"]
+    # la clase anidada se queda sus llamadas; la externa no las repite
+    n = by("class A {\n  void m(){fone();}\n  class B {\n    int z = zzzz();\n  }\n  int w = wwww();\n}\n", "java")
+    assert (n["A"].calls, n["B"].calls) == (["wwww"], ["zzzz"])
+    r = by("class A\n  class B\n    foo1()\n    def n; bar1(); end\n  end\nend\n", "ruby")
+    assert (r["A"].calls, r["B"].calls) == ([], ["foo1"])
+
+
+def test_two_defs_on_one_line_and_fake_defs():
+    from leo_code.core.parser_generic import extract_generic
+    names = lambda src, lang: sorted((c.type, c.name) for c in extract_generic(src, "a", lang))
+    # el método que contiene una clase anónima ya no se pierde
+    j = names("class A {\n  void m() { Runnable q = new Runnable(){ public void run(){ inner(); } }; outer(); }\n}\n",
+              "java")
+    assert ("function", "m") in j and ("function", "run") in j
+    # `def self.[]` es `[]`, no una función `self`
+    assert names("class A\n  def self.[](k)\n    k\n  end\nend\n", "ruby") == [("class", "A"), ("function", "[]")]
+    # `impl Trait` en un parámetro o `fn foo_impl<T>(` no son bloques impl
+    rs = names("fn e(p: impl AsRef<str>) -> u8 { 1 }\nfn search_impl<M>(m: M) {}\nimpl Foo {\n    fn g(&self) {}\n}\n",
+               "rust")
+    assert [n for t, n in rs if t == "class"] == ["Foo"]

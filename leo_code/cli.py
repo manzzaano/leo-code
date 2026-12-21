@@ -147,15 +147,21 @@ def cmd_index(args) -> int:
         print(f"    {lang:<12}{n:>8,}")
     from leo_code.core.graphquery import GraphQuery
     gq = GraphQuery({c.id: c for c in caps})
-    n_callers = lambda c: len({x.name for x in gq._callers_of(c.name)})
-    hubs = sorted((c for c in caps if c.type not in ("module", "file_header", "variable", "constant")),
-                  key=n_callers, reverse=True)[:5]
-    hubs = [c for c in hubs if n_callers(c)]
+    # por nombre: los callers se cuentan por nombre, y las sobrecargas (`fromJson` x 5 en gson)
+    # llenaban la lista con el mismo símbolo
+    defs: dict[str, list] = {}
+    for c in caps:
+        if c.type not in ("module", "file_header", "variable", "constant"):
+            defs.setdefault(c.name, []).append(c)
+    n_callers = {name: len({x.name for x in gq._callers_of(name)}) for name in defs}
+    hubs = [n for n in sorted(defs, key=lambda n: (-n_callers[n], n))[:5] if n_callers[n]]
     if hubs:
         print("  most depended-on (run graph op=guard before touching these):")
-        for c in hubs:
+        for name in hubs:
+            c = min(defs[name], key=lambda d: (d.file_path, d.start_line))
             rel = os.path.relpath(c.file_path, repo).replace("\\", "/")
-            print(f"    {c.name:<32} {n_callers(c):>3} callers  {rel}:{c.start_line}")
+            more = f" (+{len(defs[name]) - 1} more defs)" if len(defs[name]) > 1 else ""
+            print(f"    {name:<32} {n_callers[name]:>3} callers  {rel}:{c.start_line}{more}")
     print(f"  index cache: {engine.repo_index_path(repo)}")
     from leo_code.guard_hook import write_guard_map
     try:   # un proceso de un tiro: el mapa del aviso antes de editar, aquí y ya

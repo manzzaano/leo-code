@@ -49,7 +49,8 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "struct": r"(?:pub\s+)?struct\s+(\w+)(?:<[^>]+>)?",
         "enum": r"(?:pub\s+)?enum\s+(\w+)",
         # `impl fmt::Display for Foo` es de Foo (antes se llamaba `fmt`)
-        "impl": (r"impl\s*(?:<[^{]*?>)?\s+(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?"
+        # al principio de línea: `x: impl Into<T>` en un parámetro no es un bloque impl
+        "impl": (r"^[ \t]*(?:(?:unsafe|default)\s+)*impl\s*(?:<[^{]*?>)?\s+(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?"
                  r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?|dyn\s+)?(?:[\w]+::)*(\w+|\[[^\]\n]*\]|\([^)\n]*\))"),
         "mod": r"(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*\{",
         "trait": r"(?:pub\s+)?trait\s+(\w+)",
@@ -74,7 +75,7 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
     "ruby": {
         # `def self.x` / `def Foo.x`, `x?`, `x!`, `x=`: antes el grupo 1 era `self.` (o None)
         # y casi todos los métodos se perdían (sinatra: 82 de 896)
-        "def": r"^[ \t]*def\s+(?:\w+\.)?(\w+[?!=]?)(?:\s*\((.*?)\))?",
+        "def": r"^[ \t]*def\s+(?:\w+\.)?(\w+[?!=]?)(?![.\w])(?:\s*\((.*?)\))?",
         # operadores: def ==(o), def [](k), def <=>(o), def -@
         "op_def": (r"^[ \t]*def\s+(?:\w+\.)?(===?|!=|<=>|=~|!~|\[\]=?|[-+!~]@|<<|>>|<=|>=|\*\*"
                    r"|[-+*/%<>!~^&|])\s*(?:\((.*?)\))?"),
@@ -224,7 +225,7 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
     capsules = []
     # una definición por línea y clase de símbolo: `class A { void M() {} }` o
     # `interface I { fun x() }` perdían la clase (o el método) por compartir línea
-    seen_lines: set[tuple[int, bool]] = set()
+    seen_lines: set[tuple] = set()
     lines = content.split("\n")
     # Lenguajes de llaves: los símbolos, el fin del cuerpo y las llamadas se buscan con
     # strings y comentarios tapados (mismas posiciones). Antes un `"func Bogus() {"` era una
@@ -246,7 +247,9 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
         for match in re.finditer(pattern, src, re.MULTILINE):
             lineno = bisect_right(newlines, match.start() - 1) + 1
 
-            key = (lineno, ptype in _CLASS_PTYPES)
+            # con el nombre: `void m() { new Runnable(){ public void run(){…} }; }` perdía `m`
+            # (otro patrón ya había cogido `run` en esa línea)
+            key = (lineno, ptype in _CLASS_PTYPES, _match_name(match))
             if key in seen_lines and ptype not in ("import", "require", "include", "using"):
                 continue
 
@@ -260,7 +263,55 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
                 capsules.append(cap)
 
     attach_owner_classes(capsules)
+    _own_class_calls(capsules, lines, language, masked, pairs, newlines)
     return capsules
+
+
+def _match_name(match: re.Match) -> str:
+    return next((g for g in match.groups() if g), match.group(0)).strip("`")
+
+
+def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, masked: str | None,
+                     pairs: dict[int, int] | None, newlines: list[int]) -> None:
+    """Llamadas de una clase = las de su cuerpo fuera de sus funciones y de sus clases
+    anidadas (inicializadores, bloques estáticos, DSL de Ruby). Antes la clase sumaba las de
+    todos sus métodos y salía en who_calls como llamadora de todo lo que llaman (gson: 1 de
+    cada 4 callers; rack: 58 %), e impact subía por quien la construye. Como Go, donde el
+    struct nunca tuvo cuerpo con métodos.
+
+    Lenguajes de llaves: se tapa de cada miembro solo del nombre a su `}` (en `void m() {}
+    int y = g();` la `g` sigue siendo de la clase). Resto: líneas enteras."""
+    text = masked if masked is not None else "\n".join(lines)
+    starts = [0] + [n + 1 for n in newlines]
+    off = lambda ln: starts[ln - 1] if ln - 1 < len(starts) else len(text)
+    members = [c for c in caps if c.type == "function" or c.type == "class"]
+    for k in (c for c in caps if c.type == "class" and c.end_line > c.start_line):
+        inner = [m for m in members if m is not k and k.start_line <= m.start_line and m.end_line <= k.end_line
+                 and (m.type == "function" or m.start_line > k.start_line)]
+        if not inner:
+            continue
+        lo, hi = off(k.start_line), off(k.end_line + 1)
+        buf = list(text[lo:hi])
+        for m in inner:
+            span = None
+            if pairs is not None:
+                a = off(m.start_line)
+                hit = re.search(r"(?<![\w$])" + re.escape(m.name.strip("`")) + r"(?![\w$])",
+                                text[a:off(m.start_line + 1)])
+                if hit:
+                    o = text.find("{", a + hit.start(), off(m.end_line + 1))
+                    if o >= 0 and pairs.get(o, o) < off(m.end_line + 1):
+                        span = (a + hit.start(), pairs.get(o, o) + 1)
+            if span is None:   # sin llaves o sin cuerpo: sus líneas enteras
+                span = (off(m.start_line), off(m.end_line + 1))
+            for i in range(max(span[0], lo), min(span[1], hi)):
+                if buf[i - lo] != "\n":
+                    buf[i - lo] = " "
+        own = "".join(buf)
+        if language in _KW_LANGS:
+            from leo_code.core.parser_keyword import strip_headers
+            own = strip_headers(own, language)
+        k.calls = _find_calls_in_block(own, language)
 
 
 _OWNER_TYPES = {"class"}
