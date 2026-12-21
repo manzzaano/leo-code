@@ -310,8 +310,10 @@ def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, maske
                             end = off(m.end_line + 1)
                         # desde el principio de la línea si antes del nombre solo hay la
                         # cabecera (`int Function(int) f(`: `Function(` no es una llamada de la clase)
-                        head = text[a:a + hit.start()]
-                        span = (a if not re.search(r"[;}]", head) else a + hit.start(), end)
+                        head = re.sub(r"\bFunction\s*(?:<[^>\n]*>)?\s*\([^()\n]*\)", "", text[a:a + hit.start()])
+                        # `val x = reg(object : R { fun m() {…} })`: la cabecera tiene `=`/`(`,
+                        # y `reg(` sí es de la clase
+                        span = (a if not re.search(r"[;{}(=]", head) else a + hit.start(), end)
             if span is None:   # sin llaves o sin cuerpo: sus líneas enteras
                 span = (off(m.start_line), off(m.end_line + 1))
             for i in range(max(span[0], lo), min(span[1], hi)):
@@ -410,8 +412,10 @@ def _mask(content: str, language: str) -> str:
     # Un nivel de llaves o paréntesis dentro, con sus strings (`${m.map { "}" }}`). Sin cerrar,
     # el string acaba en su línea: si no, cada `"` de una línea larga la recorría entera
     _str = r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
-    _inner = (r'(?:[^{}()"\'\n]|' + _str + r'|\{(?:[^{}"\'\n]|' + _str + r')*\}'
-              r'|\((?:[^()"\'\n]|' + _str + r')*\))*')
+    # la interpolación puede cruzar líneas (`"${f(\n a,\n)}"`, okhttp HttpUrl.parse); con tope
+    # de piezas para que una `${` sin cerrar no recorra el archivo desde cada `"`
+    _inner = (r'(?:[^{}()"\']|' + _str + r'|\{(?:[^{}"\']|' + _str + r'){0,2000}\}'
+              r'|\((?:[^()"\']|' + _str + r'){0,2000}\)){0,2000}')
     _eol = r'(?:"|\\?(?=\n|\Z))'   # también con una `\` suelta al final de la línea
     if language in ("kotlin", "dart", "scala"):
         parts.append(r'"(?:\\.|\$\{' + _inner + r'\}|[^"\\\n])*' + _eol)
@@ -573,7 +577,7 @@ def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = Fal
     if i < 0:
         return None
     close = pairs.get(i, i)
-    if expr_eq:
+    if expr_eq and _header_has_eq(masked, pos, i):
         # `= if (a) {…} else {…}`, `= try {…} catch (e) {…}`, `= a.b {…}.d {…}`: la expresión
         # sigue tras la `}` (antes el cuerpo acababa en la primera)
         while m := _EXPR_CHAIN.match(masked, close + 1):
@@ -586,13 +590,29 @@ def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = Fal
                 break
             close = pairs.get(j, j)
         # cuerpo de expresión (`= …{…} + y()`): lo que sigue a la `}` en su línea es suyo
-        if re.search(r"(?<![=!<>])=(?![=>])", masked[pos:i]):
-            eol = masked.find("\n", close)
-            semi = masked.find(";", close, eol if eol >= 0 else len(masked))
-            stop = semi if semi >= 0 else (eol if eol >= 0 else len(masked))
-            if masked[close + 1:stop].strip():
-                close = stop - 1
+        eol = masked.find("\n", close)
+        semi = masked.find(";", close, eol if eol >= 0 else len(masked))
+        stop = semi if semi >= 0 else (eol if eol >= 0 else len(masked))
+        if masked[close + 1:stop].strip():
+            close = stop - 1
     return close
+
+
+def _header_has_eq(masked: str, pos: int, i: int) -> bool:
+    """¿Hay un `=` de cuerpo de expresión entre la cabecera y el `{`? A profundidad 0: el de
+    un valor por defecto (`f(a: Int = 1)`) o una anotación (`@A(x=1)`) no cuenta; `==`,
+    `=>`, `<=`… tampoco. Sin esto un `else` de un `if` de fuera se pegaba a la función."""
+    d = 0
+    for k in range(pos, i):
+        ch = masked[k]
+        if ch in "([":
+            d += 1
+        elif ch in ")]":
+            d = max(0, d - 1)
+        elif (ch == "=" and d == 0 and masked[k + 1:k + 2] not in ("=", ">")
+              and masked[k - 1:k] not in ("=", "!", "<", ">")):
+            return True
+    return False
 
 
 _EXPR_CHAIN = re.compile(r"\s*(?:(?:else|catch|finally)\b|\??\.\w)")
