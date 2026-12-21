@@ -88,3 +88,176 @@ def test_same_line_class_and_method_backticks_and_keyword_names():
     assert ("function", "returns 200 when ok", 2, 4, "T") in k
     php = {c[1] for c in _s("<?php\nclass P {\n  public function catch($e) {\n  }\n}\nif ($a) {}\n", "php")}
     assert php == {"P", "catch"}
+
+
+def test_masking_interpolation_nested_comments_raw_strings():
+    from leo_code.core.parser_generic import extract_generic
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    kt = spans('class A {\n  fun a() {\n    val s = "x ${if (b) "}" else "y"} z"\n    one()\n  }\n'
+               '  fun b() { two() }\n}\n', "kotlin")
+    assert kt["a"] == (2, 5, ["one"]) and kt["A"][2] == []
+    sw = spans('class A {\n  func a() {\n    let s = "x \\(d["}"]!) z"\n    one()\n  }\n}\n', "swift")
+    assert sw["a"] == (2, 5, ["one"])
+    da = spans('class A {\n  void a() {\n    var s = "x ${m["}"]} z";\n    one();\n  }\n}\n', "dart")
+    assert da["a"] == (2, 5, ["one"])
+    rs = spans("/* a /* nested */ fn fake() { } */\nfn real() {\n    one();\n}\n", "rust")
+    assert set(rs) == {"real"}
+    cs = spans('class A {\n  void N() { var r = """\n  } "quoted" {\n  """; two(); }\n}\n', "csharp")
+    assert cs["N"] == (2, 4, ["two"])
+
+
+def test_expression_bodies_that_open_a_block():
+    from leo_code.core.parser_generic import extract_generic
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    sc = spans("class A {\n  def a() = {\n    one()\n  }\n  def b(): Int = two()\n  def c() =\n    three()\n}\n",
+               "scala")
+    assert (sc["a"], sc["b"], sc["c"], sc["A"][2]) == ((2, 4, ["one"]), (5, 5, ["two"]), (6, 7, ["three"]), [])
+    kt = spans("class A {\n  fun a() = run {\n    one()\n  }\n  fun b() = two()\n}\n", "kotlin")
+    assert (kt["a"], kt["b"]) == ((2, 4, ["one"]), (5, 5, ["two"]))
+
+
+def test_masking_is_linear_on_unclosed_nested_comments():
+    import time
+    from leo_code.core.parser_generic import _mask
+    t = time.perf_counter()
+    _mask("/* " + "a /* b " * 50000, "rust")   # antes: 85 s
+    _mask('"' + "${" * 50000, "kotlin")
+    assert time.perf_counter() - t < 5
+
+
+def test_review_b5390d8_interpolated_lambdas_chains_and_unclosed_strings():
+    import time
+    from leo_code.core.parser_generic import extract_generic, _mask
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    kt = spans('class A {\n fun f() {\n  val a = "${m.map { "}" }}"\n  gone()\n }\n fun h() { ione() }\n}\n', "kotlin")
+    assert kt["f"] == (2, 5, ["gone"]) and kt["h"] == (6, 6, ["ione"])
+    sw = spans('class A {\n func f() {\n  let a = "\\(x.map { "}" })"\n  gone()\n }\n}\n', "swift")
+    assert sw["f"] == (2, 5, ["gone"])
+    for src in ("fun f() = if (a) {\n bone()\n} else {\n cone()\n}\nfun z() { yone() }\n",
+                "fun f() = a.b {\n bone()\n}.d {\n cone()\n}\nfun z() { yone() }\n",
+                "fun f() = try {\n bone()\n} catch (e: E) {\n cone()\n}\nfun z() { yone() }\n"):
+        k = spans(src, "kotlin")
+        assert k["f"] == (1, 5, ["bone", "cone"]) and k["z"] == (6, 6, ["yone"]), src
+    t = time.perf_counter()
+    for lang in ("kotlin", "swift", "dart"):
+        _mask('"\\' * 20000, lang)
+        _mask('"${' + '"\\' * 20000, lang)
+    assert time.perf_counter() - t < 3   # antes: 44 s
+
+
+def test_scala_defs_without_parens():
+    from leo_code.core.parser_generic import extract_generic
+    src = ("object O {\n  def size = {\n    compute()\n  }\n  def name: String = build()\n"
+           "  override def toString = render()\n  def isEmpty: Boolean\n  val x = 3\n}\n")
+    by = {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", "scala")}
+    assert by["size"] == (2, 4, ["compute"]) and by["name"] == (5, 5, ["build"])
+    assert by["toString"] == (6, 6, ["render"]) and by["isEmpty"] == (7, 7, []) and by["O"][2] == []
+
+
+def test_expression_bodies_one_line_blocks_and_tails():
+    from leo_code.core.parser_generic import extract_generic
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    k = spans("fun f() = if (a) { bone() }\n else { cone() }\nfun z() { yone() }\n", "kotlin")
+    assert k["f"] == (1, 2, ["bone", "cone"]) and k["z"] == (3, 3, ["yone"])
+    k = spans("fun b() = listOf(1).map { it } + other()\nfun z() { yone() }\n", "kotlin")
+    assert k["b"] == (1, 1, ["listOf", "other"])
+    s = spans("object O {\n  def f = try { aone() }\n  finally { bone() }\n  def z = zone()\n}\n", "scala")
+    assert s["f"] == (2, 3, ["aone", "bone"]) and s["O"][2] == []
+
+
+def test_scala_operator_and_backtick_defs():
+    from leo_code.core.parser_generic import extract_generic
+    src = ("class V {\n  def +(o: V): V = add(o)\n  def ==(o: Any): Boolean = same(o)\n"
+           "  def `type`: String = kind()\n  def unary_- : V = neg()\n  def name_=(n: String) = setName(n)\n}\n")
+    by = {c.name: sorted(c.calls) for c in extract_generic(src, "a", "scala")}
+    assert by == {"+": ["add"], "==": ["same"], "type": ["kind"], "unary_-": ["neg"], "name_=": ["setName"], "V": []}
+
+
+def test_dart_function_typed_returns():
+    from leo_code.core.parser_generic import extract_generic
+    src = ("class A {\n  int Function(int) adder(int n) {\n    return makeAdder(n);\n  }\n"
+           "  void Function()? cb(String s) => pick(s);\n}\n")
+    by = {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", "dart")}
+    assert by == {"adder": (2, 4, ["makeAdder"]), "cb": (5, 5, ["pick"]), "A": (1, 6, [])}
+
+
+def test_review_b14ee6e_initializer_calls_and_outer_else():
+    from leo_code.core.parser_generic import extract_generic
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    sc = spans("class Outer {\n  lazy val xx = registerThing(new Runnable { def runIt() = { callM() } })\n"
+               "  val yy = 1\n}\n", "scala")
+    assert sc["Outer"][2] == ["registerThing"] and sc["runIt"][2] == ["callM"]
+    kt = spans("class Outer {\n  val w = initW(fun mm2() { callN() })\n}\n", "kotlin")
+    assert kt["Outer"][2] == ["initW"]
+    js = spans("if (cond) function firstFn() { callA(); }\nelse other();\nfunction secondFn() { callB(); }\n",
+               "javascript")
+    assert js["firstFn"] == (1, 1, ["callA"])
+
+
+def test_multiline_interpolation():
+    import time
+    from leo_code.core.parser_generic import extract_generic, _mask
+    src = ('class A {\n  fun f() {\n    require(x) {\n      "Bad: \\"${input.substring(\n        a + 1,\n'
+           '        b,\n      )}\\""\n    }\n    tail()\n  }\n  fun g() { gone() }\n}\n')
+    by = {c.name: (c.start_line, c.end_line) for c in extract_generic(src, "a", "kotlin")}
+    assert by["f"] == (2, 10) and by["g"] == (11, 11)
+    t = time.perf_counter()
+    for lang in ("kotlin", "swift", "dart"):
+        _mask('"${' + "x\n" * 100000, lang)
+        _mask('"${(\n' * 30000, lang)
+    assert time.perf_counter() - t < 5
+
+
+def test_review_45a458f_generic_eq_and_annotations():
+    from leo_code.core.parser_generic import extract_generic
+    def spans(src, lang):
+        return {c.name: (c.start_line, c.end_line, sorted(c.calls)) for c in extract_generic(src, "a", lang)}
+    k = spans("class C {\n fun f(): List<Int>= if (c) {\n aone()\n } else {\n bone()\n }\n fun g(){cone()}\n}\n", "kotlin")
+    assert k["f"] == (2, 6, ["aone", "bone"]) and k["C"][2] == []
+    k = spans('class C {\n @get:jvmName("xx") fun m() { aone() }\n}\n', "kotlin")
+    assert k["C"][2] == [] and k["m"][2] == ["aone"]
+
+
+def test_scala3_indentation_blocks():
+    from leo_code.core.parser_generic import extract_generic
+    src = ("class Account(owner: String):\n  private var bal = initBal()\n\n  def deposit(x: Int): Unit =\n"
+           "    bal += x\n    logIt(x)\n\n  def show = render(bal)\nend Account\n\nobject Main:\n"
+           "  def main(args: Array[String]): Unit =\n    run()\n\nclass Old {\n  def gg() = gone()\n}\n")
+    by = {c.name: (c.start_line, c.end_line, sorted(c.calls), (c.properties or {}).get("class"))
+          for c in extract_generic(src, "a", "scala")}
+    assert by["Account"] == (1, 9, ["initBal"], None)
+    assert by["deposit"] == (4, 6, ["logIt"], "Account") and by["show"][3] == "Account"
+    assert by["Main"][:2] == (11, 13) and by["main"] == (12, 13, ["run"], "Main")
+    assert by["Old"] == (15, 17, [], None)
+
+
+def test_scala_and_nested_classes_parse_linearly():
+    import time
+    from leo_code.core.parser_generic import extract_generic
+    cases = [
+        ("class A:\n" + "".join(f"  def f{i} = call{i}(1)\n" for i in range(20000)), "scala"),
+        ("".join("  " * i + f"class C{i}:\n" + "  " * (i + 1) + "def m = zz(1)\n" for i in range(150)), "scala"),
+        ("object A:\n" + "".join(f"  object B{i}:\n    def a = xx(1)\n    def b = yy(2)\n" for i in range(5000)), "scala"),
+        ("class A {\n" + "".join(f"  fun f{i}() = call{i}(1)\n" for i in range(20000)) + "}\n", "kotlin"),
+    ]
+    t = time.perf_counter()
+    for src, lang in cases:
+        extract_generic(src, "a", lang)
+    assert time.perf_counter() - t < 12   # antes: 11 s el primero y 13 s el segundo
+
+
+def test_generated_one_line_classes_parse_linearly():
+    import time
+    from leo_code.core.parser_generic import extract_generic
+    cases = [("class A { " + " ".join(f"fun f{i}() {{ call{i}() }}" for i in range(8000)) + " }\n", "kotlin"),
+             ("class A { " + " ".join(f"def f{i}() = {{ call{i}() }}" for i in range(8000)) + " }\n", "scala"),
+             ("object A { " + " ".join(f"def f{i} = call{i}(1)" for i in range(8000)) + " }\n", "scala")]
+    t = time.perf_counter()
+    for src, lang in cases:
+        extract_generic(src, "a", lang)
+    assert time.perf_counter() - t < 15   # antes: 30 s, 99 s y >170 s

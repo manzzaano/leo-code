@@ -129,6 +129,13 @@ def check_d(repos):
                 f"guardián review peor {g_worst*1000:.0f}ms (<2s)")
 
 
+# reconstrucción / calibración: 18,7 en CI (27b6362) y 22,8-24,2 en local (21/12; el absoluto
+# varió 18,2-21,9 en local y 16,1-24,6 en CI). 1,5× lo de CI: una ralentización de 1,5× salta.
+# Un O(n²) lo pasa de largo; perder la caché HTTP lo caza (e2) por proporción.
+_E_REL_LIMIT = 28.0
+_E_SLOW_CAP = 1.6   # el límite absoluto se estira como mucho esto (ruido visto: 24,6/16,1 = 1,53)
+
+
 def check_e(repos):
     """PRESUPUESTO POST-EDICIÓN: lo que paga la llamada al tool justo después de que el
     agente toque un archivo. El chequeo (d) mide la query ya construida; esto mide
@@ -161,7 +168,16 @@ def check_e(repos):
     # máquina; el mínimo es lo que cuesta el código. La caché HTTP de cada cápsula se vacía
     # en cada vuelta para medir siempre en frío.
     per_symbol = float("inf")
+    calib = float("inf")
     for _ in range(3):
+        # calibración: trabajo fijo del mismo tipo (objetos y dicts de Python, O(n)) en el
+        # mismo proceso. 21/12: el mismo código dio 16,1 µs en un runner y 24,6 en otro; el
+        # cociente con esto no depende de la máquina
+        gc.collect()
+        t0 = time.perf_counter()
+        ref = {c.id: (c.name, c.file_path, len(c.calls or ())) for c in idx.get_capsules().values()}
+        sorted(ref, key=lambda k: ref[k])
+        calib = min(calib, (time.perf_counter() - t0) / max(n, 1) * 1e6)
         for c in idx.get_capsules().values():
             c._http_scan = None
         gc.collect()
@@ -210,10 +226,15 @@ def check_e(repos):
     # máquina: 0,10-0,11 (django, 18/11). Perder update lo caza `incremental`.
     budget_edit = 6 + 40_000 / max(n, 1)
     ratio = per_edit / max(per_symbol, 1e-9)
-    ok = (per_symbol <= budget and per_edit <= budget_edit and ratio <= 0.35
+    # Vale el límite absoluto o el relativo a la calibración: un runner lento sube los dos
+    # tiempos y el cociente no cambia; una regresión de complejidad (O(n²), perder la caché)
+    # sube solo la reconstrucción y salta en los dos.
+    rel = per_symbol / max(calib, 1e-9)
+    slow = min(_E_SLOW_CAP, max(1.0, per_symbol / budget)) if rel <= _E_REL_LIMIT else 1.0
+    ok = (per_symbol <= budget * slow and per_edit <= budget_edit * slow and ratio <= 0.35
           and incremental and not inline_write)
     return ok, (f"{Path(repo).name}, {n:,} símbolos: reconstrucción "
-                f"{per_symbol:.1f} µs/símbolo (<{budget:.1f}) · tras editar 1 archivo "
+                f"{per_symbol:.1f} µs/símbolo (<{budget:.1f}; {rel:.1f}× la calibración, <{_E_REL_LIMIT}) · tras editar 1 archivo "
                 f"{per_edit:.1f} (<{budget_edit:.1f}; {ratio:.2f} del frío, <0,35; incremental: {'sí' if incremental else 'NO ❌'}) · índice escrito dentro de la "
                 f"llamada: {'SÍ ❌' if inline_write else 'no'}")
 

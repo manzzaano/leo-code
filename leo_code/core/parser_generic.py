@@ -5,7 +5,7 @@ Para lenguajes sin patterns específicos, usa heurística de indentación.
 """
 
 import re
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 from leo_code.core.parser import Capsule, _make_id
@@ -132,7 +132,10 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         "import": r"import\s+([\w.]+)",
     },
     "scala": {
-        "function": r"def\s+(\w+)\s*(?:" + _SG + r")?\s*\(" + _JPARAMS + r"\)",
+        # también sin paréntesis: `def size = {`, `def name: String = …`, `override def
+        # toString = …` (antes no eran cápsulas y su cuerpo iba a la clase)
+        # operadores (`def +(x)`, `def ==(o)`) y nombres entre backticks (`def \`type\``)
+        "function": r"\bdef\s+(\w+_[!#%&*+\-/<=>?@\\^|~:]+|\w+|`[^`\n]+`|[!#%&*+\-/<=>?@\\^|~:]+)\s*(?:" + _SG + r")?\s*(?:\(" + _JPARAMS + r"\)|(?=[:=]|\{|\n))",
         "class": r"\b(?:class|trait)[ \t]+" + _NOTNAME + r"(\w+)",
         "object": r"object\s+(\w+)",
         "import": r"import\s+([\w.]+)",
@@ -142,7 +145,8 @@ _LANG_PATTERNS: dict[str, dict[str, str]] = {
         # constructores con nombre; solo con cuerpo (`{` o `=>`): una llamada acaba en `;`
         "function": (r"^[ \t]*(?:@\w+(?:\([^)\n]*\))?[ \t]+)*(?:(?:static|external|factory|abstract)\s+)*"
                      r"(?:(?!(?:return|new|else|throw|await|yield|if|for|while|switch|catch|assert|case)\b)"
-                     r"[\w.$]+(?:" + _JG + r")?\??[ \t]+)?(?:set[ \t]+)?(\w+(?:\.\w+)?)\s*(?:" + _JG + r")?\s*\("
+                     # tipo función de retorno: `int Function(int) f(`, `void Function()? g(`
+                     r"[\w.$]+(?:" + _JG + r")?\??(?:[ \t]+Function[ \t]*(?:" + _JG + r")?\([^()\n]*\)\??)?[ \t]+)?(?:set[ \t]+)?(\w+(?:\.\w+)?)\s*(?:" + _JG + r")?\s*\("
                      + _JPARAMS + r"\)\s*(?:async\*?|sync\*)?\s*(?:\{|=>)"),
         # `abstract mixin class X`, `extension type Foo._(…)`; `extension on String` no tiene nombre
         "class": (r"\b(?:(?:mixin[ \t]+)?class|mixin|enum|extension(?:[ \t]+type)?)[ \t]+"
@@ -236,6 +240,8 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
     if mlines is not None and language != "sql":
         from leo_code.core.parser_keyword import block_ends
         kw_index = block_ends(mlines, language)   # una pasada por archivo
+    elif language == "scala" and masked is not None:
+        kw_index = _indent_index(masked.split("\n"))   # Scala 3: una pasada por archivo
     else:
         kw_index = None
     # línea de un offset por bisección: contar "\n" desde el principio en cada símbolo era
@@ -271,6 +277,23 @@ def _match_name(match: re.Match) -> str:
     return next((g for g in match.groups() if g), match.group(0)).strip("`")
 
 
+def _find_word(text: str, word: str, start: int, end: int) -> int | None:
+    """Posición absoluta de `word` en `text[start:end]` sin letras, dígitos, `_` ni `$`
+    pegados. Sin compilar una regex por nombre (con miles de miembros era la mitad del
+    tiempo) ni copiar la línea (8000 miembros en una línea: cuadrático)."""
+    if not word:
+        return None
+    i = text.find(word, start, end)
+    while i >= 0:
+        before = text[i - 1] if i > start else " "
+        j = i + len(word)
+        after = text[j] if j < end else " "
+        if not (before.isalnum() or before in "_$") and not (after.isalnum() or after in "_$"):
+            return i
+        i = text.find(word, i + 1, end)
+    return None
+
+
 def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, masked: str | None,
                      pairs: dict[int, int] | None, newlines: list[int]) -> None:
     """Llamadas de una clase = las de su cuerpo fuera de sus funciones y de sus clases
@@ -284,34 +307,72 @@ def _own_class_calls(caps: list[Capsule], lines: list[str], language: str, maske
     text = masked if masked is not None else "\n".join(lines)
     starts = [0] + [n + 1 for n in newlines]
     off = lambda ln: starts[ln - 1] if ln - 1 < len(starts) else len(text)
-    members = [c for c in caps if c.type == "function" or c.type == "class"]
+    members = sorted((c for c in caps if c.type == "function" or c.type == "class"),
+                     key=lambda c: (c.start_line, -c.end_line))
+    member_starts = [m.start_line for m in members]
+    spans: dict[str, tuple[int, int]] = {}
+
+    def span_of(m: Capsule) -> tuple[int, int]:
+        if m.id in spans:
+            return spans[m.id]
+        span = None
+        if pairs is not None:
+            a = off(m.start_line)
+            hit = _find_word(text, m.name.strip("`"), a, off(m.start_line + 1))
+            if hit is not None:
+                hit -= a
+                o = text.find("{", a + hit, off(m.end_line + 1))
+                if o >= 0 and pairs.get(o, o) < off(m.end_line + 1):
+                    end = pairs.get(o, o) + 1
+                    if end < off(m.end_line):   # `= try {…}\n finally {…}`: hasta su última línea
+                        end = off(m.end_line + 1)
+                    # desde el principio de la línea si antes del nombre solo hay la
+                    # cabecera (`int Function(int) f(`: `Function(` no es una llamada de la clase)
+                    head = "" if hit > 300 else re.sub(r"\bFunction\s*(?:<[^>\n]*>)?\s*\([^()\n]*\)|@[\w.:]+(?:\s*\([^()\n]*\))?",
+                                  "", text[a:a + hit])   # y las anotaciones
+                    # `val x = reg(object : R { fun m() {…} })`: la cabecera tiene `=`/`(`,
+                    # y `reg(` sí es de la clase
+                    # (una cabecera de más de 300 caracteres no es solo cabecera: línea generada)
+                    span = (a if hit <= 300 and not re.search(r"[;{}(=]", head) else a + hit, end)
+        if span is None:   # sin llaves o sin cuerpo: sus líneas enteras
+            span = (off(m.start_line), off(m.end_line + 1))
+        spans[m.id] = span
+        return span
+
     for k in (c for c in caps if c.type == "class" and c.end_line > c.start_line):
-        inner = [m for m in members if m is not k and k.start_line <= m.start_line and m.end_line <= k.end_line
-                 and (m.type == "function" or m.start_line > k.start_line)]
-        if not inner:
-            continue
+        # miembros por bisección y solo los de fuera: lo de un miembro anidado ya lo tapa el
+        # que lo contiene (antes, carácter a carácter y todos: cúbico con clases anidadas)
+        i0 = bisect_left(member_starts, k.start_line)
+        i1 = bisect_right(member_starts, k.end_line)
         lo, hi = off(k.start_line), off(k.end_line + 1)
-        buf = list(text[lo:hi])
-        for m in inner:
-            span = None
-            if pairs is not None:
-                a = off(m.start_line)
-                hit = re.search(r"(?<![\w$])" + re.escape(m.name.strip("`")) + r"(?![\w$])",
-                                text[a:off(m.start_line + 1)])
-                if hit:
-                    o = text.find("{", a + hit.start(), off(m.end_line + 1))
-                    if o >= 0 and pairs.get(o, o) < off(m.end_line + 1):
-                        span = (a + hit.start(), pairs.get(o, o) + 1)
-            if span is None:   # sin llaves o sin cuerpo: sus líneas enteras
-                span = (off(m.start_line), off(m.end_line + 1))
-            for i in range(max(span[0], lo), min(span[1], hi)):
-                if buf[i - lo] != "\n":
-                    buf[i - lo] = " "
-        own = "".join(buf)
+        cut: list[tuple[int, int]] = []
+        for m in members[i0:i1]:
+            if m is k or m.end_line > k.end_line or (m.type != "function" and m.start_line == k.start_line):
+                continue
+            x, y = span_of(m)
+            x, y = max(x, lo), min(y, hi)
+            if y <= x:
+                continue
+            if cut and x <= cut[-1][1]:
+                if y > cut[-1][1]:
+                    cut[-1] = (cut[-1][0], y)
+                continue
+            cut.append((x, y))
+        if not cut:
+            continue
+        parts, pos = [], lo
+        for x, y in sorted(cut):
+            if x > pos:
+                parts.append(text[pos:x])
+            parts.append(re.sub(r"[^\n]+", " ", text[max(x, pos):y]))
+            pos = max(pos, y)
+        parts.append(text[pos:hi])
+        own = "".join(parts)
         if language in _KW_LANGS:
             from leo_code.core.parser_keyword import strip_headers
             own = strip_headers(own, language)
-        k.calls = _find_calls_in_block(own, language)
+        # sin su propio nombre: `class A(x: Int)` (Kotlin, Scala) no es una llamada a A
+        k.calls = [c for c in _find_calls_in_block(own, language) if c != k.name]
 
 
 _OWNER_TYPES = {"class"}
@@ -380,6 +441,10 @@ def _mask(content: str, language: str) -> str:
         return rx.sub(lambda m: re.sub(r"[^\n]", "\x01", m.group(0)), content)
     # `|\Z`: un `/*` sin cerrar llega al final de una vez (sin, cada `/*` recorría el resto)
     parts = [r"/\*[\s\S]*?(?:\*/|\Z)"]
+    if language == "rust":   # los comentarios de bloque se anidan: /* a /* b */ fn x() {} */
+        # (dos niveles; alternativas sin ambigüedad y el interior sin cerrar llega al final:
+        # lineal, un `/*` suelto con muchos `/*` dentro no recorre el archivo por cada uno)
+        parts = [r"/\*(?:[^/*]|/(?!\*)|\*(?!/)|/\*(?:[^*]|\*(?!/))*(?:\*/|\Z))*(?:\*/|\Z)"]
     if language in ("java", "kotlin", "scala", "swift", "dart"):
         parts.append(r'"""[\s\S]*?(?:"""|\Z)')
     # sin cerrar llegan al final (`|\Z`): si no, cada apertura recorría el resto del archivo.
@@ -389,7 +454,24 @@ def _mask(content: str, language: str) -> str:
     if language == "swift":
         parts.append(r'(?P<sw>#+)"[\s\S]*?(?:"(?P=sw)|\Z)')               # #"…"#, #"""…"""#
     if language == "csharp":
+        parts.append(r'\$*(?P<cr>"{3,})[\s\S]*?(?:(?P=cr)|\Z)')         # raw """…""" (C# 11)
         parts.append(r'\$?@\$?"(?:[^"]|"")*"')                     # @"C:\dir\" con "" dentro
+    # interpolación con strings dentro: "a ${if (b) "}" else "c"} d" (Kotlin, Dart, Scala) o
+    # "a \(d["}"]) b" (Swift); el `"` interior cerraba el string y la `}` descuadraba el cuerpo
+    # Un nivel de llaves o paréntesis dentro, con sus strings (`${m.map { "}" }}`). Sin cerrar,
+    # el string acaba en su línea: si no, cada `"` de una línea larga la recorría entera
+    _str = r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\''
+    # la interpolación puede cruzar líneas (`"${f(\n a,\n)}"`, okhttp HttpUrl.parse); con tope
+    # de piezas para que una `${` sin cerrar no recorra el archivo desde cada `"`
+    _inner = (r'(?:[^{}()"\']|' + _str + r'|\{(?:[^{}"\']|' + _str + r'){0,2000}\}'
+              r'|\((?:[^()"\']|' + _str + r'){0,2000}\)){0,2000}')
+    _eol = r'(?:"|\\?(?=\n|\Z))'   # también con una `\` suelta al final de la línea
+    if language in ("kotlin", "dart", "scala"):
+        parts.append(r'"(?:\\.|\$\{' + _inner + r'\}|[^"\\\n])*' + _eol)
+        if language == "dart":
+            parts.append(r"'(?:\\.|\$\{" + _inner + r"\}|[^'\\\n])*(?:'|\\?(?=\n|\Z))")
+    if language == "swift":
+        parts.append(r'"(?:\\\(' + _inner + r'\)|\\.|[^"\\\n])*' + _eol)
     if language in ("c", "cpp", "objectivec"):
         parts.append(r'\b(?:u8|[uUL])?R"(?P<rd>[^(\s"]*)\([\s\S]*?(?:\)(?P=rd)"|\Z)')   # R"(…)"
     if language == "php":
@@ -436,7 +518,7 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
         head, name = re.split(r"[.:](?=[^.:]*$)", name, maxsplit=1)
         if ptype != "module":
             owner = re.split(r"[.:]", head)[-1]
-    if language == "kotlin" and name.startswith("`"):
+    if language in ("kotlin", "scala") and name.startswith("`"):
         name = name.strip("`")   # fun `returns 200 when ok`()
     reserved = {"if", "for", "while", "switch", "return", "throw", "else", "catch"}
     if language not in _KEYWORD_DEF:
@@ -492,6 +574,12 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
             # firma en varias líneas sin cuerpo (`fun f(\n a: Int\n): Int = a`): hasta su fin
             if ctype == "function":
                 end_lineno = max(lineno, bisect_right(newlines or [], max(stop, match.end()) - 1) + 1)
+            if language == "scala":   # Scala 3: `class A:` / `def f =` con el cuerpo indentado
+                ind_end = _indent_block_end(kw_index, lineno, bisect_right(newlines or [], match.end() - 1) + 1)
+                if ind_end > end_lineno:
+                    end_lineno = ind_end
+                    stop = (newlines[end_lineno - 1] if newlines and end_lineno - 1 < len(newlines)
+                            else len(masked))
         else:
             stop = end_pos
         stop = min(max(stop, match.end()), match.end() + 100_000)
@@ -541,7 +629,99 @@ def _brace_end(masked: str, pos: int, pairs: dict[int, int], expr_eq: bool = Fal
     """Posición de la `}` que cierra el primer `{` desde `pos` (en el texto ya tapado). Un
     `;` antes de ningún `{` es una declaración sin cuerpo (`double area();`): None."""
     i = _body_open(masked, pos, expr_eq, no_semi)
-    return None if i < 0 else pairs.get(i, i)
+    if i < 0:
+        return None
+    close = pairs.get(i, i)
+    if expr_eq and _header_has_eq(masked, pos, i):
+        # `= if (a) {…} else {…}`, `= try {…} catch (e) {…}`, `= a.b {…}.d {…}`: la expresión
+        # sigue tras la `}` (antes el cuerpo acababa en la primera)
+        while m := _EXPR_CHAIN.match(masked, close + 1):
+            eol = masked.find("\n", m.end())
+            j = masked.find("{", m.end(), eol if eol >= 0 else len(masked))
+            if j < 0:   # `.toTypedArray()` / `else c()` sin bloque: hasta el fin de su línea
+                close = (eol if eol >= 0 else len(masked)) - 1
+                continue
+            if pairs.get(j, j) <= close:
+                break
+            close = pairs.get(j, j)
+        # cuerpo de expresión (`= …{…} + y()`): lo que sigue a la `}` en su línea es suyo
+        eol = masked.find("\n", close)
+        semi = masked.find(";", close, eol if eol >= 0 else len(masked))
+        stop = semi if semi >= 0 else (eol if eol >= 0 else len(masked))
+        if 0 < stop - close <= 300 and masked[close + 1:stop].strip():   # (no una línea generada
+            close = stop - 1                                              # con mil defs: cuadrático)
+    return close
+
+
+def _indent_index(lines: list[str]) -> tuple[list[str], list[int], list[int]]:
+    """(líneas, sangría, fin) por archivo: `fin[i]` = última línea con texto (1-based) del
+    bloque más sangrado que la línea i+1. Una pasada con pila: antes cada declaración
+    recorría su bloque (cuadrático con miles de `def` en un `object` o clases anidadas)."""
+    ind = [len(t) - len(t.lstrip(" \t")) if t.strip() else -1 for t in lines]
+    ends = list(range(1, len(lines) + 1))
+    stack: list[int] = []
+    last = 0
+    for j, d in enumerate(ind):
+        if d < 0:
+            continue
+        while stack and ind[stack[-1]] >= d:
+            ends[stack.pop()] = last
+        stack.append(j)
+        last = j + 1
+    for i in stack:
+        ends[i] = last
+    for i, e in enumerate(ends):
+        ends[i] = max(e, i + 1)
+    return lines, ind, ends
+
+
+def _indent_block_end(index, lineno: int, head_line: int) -> int:
+    """Fin de un bloque por indentación (Scala 3): la cabecera acaba en `:`, `=`, `=>` o
+    `with` en la línea donde acaba la cabecera y la siguiente con texto está más sangrada
+    que la declaración. Llega a la última línea más sangrada (y a su `end X`)."""
+    if not index or head_line > len(index[0]):
+        return lineno
+    lines, ind, ends = index
+    t = lines[head_line - 1].rstrip()[-12:]   # solo el final: la línea puede ser enorme
+    if not re.search(r"(?:[:=]|=>|\bwith)$", t) or t.endswith("::"):
+        return lineno
+    base = ind[lineno - 1]
+    if ind[head_line - 1] <= base:   # el bloque cuelga de la línea donde acaba la cabecera
+        end = ends[head_line - 1]    # (`def f(\n  a: A\n)(b: B): T =` cierra a la sangría del def)
+    else:                            # cabecera más sangrada: hasta volver a la del def
+        end, j = head_line, head_line
+        while j < len(lines) and (ind[j] < 0 or ind[j] > base):
+            if ind[j] >= 0:
+                end = j + 1
+            j += 1
+    if end <= head_line:
+        return lineno
+    j = end   # `end X` a la misma sangría que la declaración
+    while j < len(lines) and ind[j] < 0:
+        j += 1
+    if j < len(lines) and ind[j] == base and re.match(r"\s*end\b", lines[j]):
+        end = j + 1
+    return end
+
+
+def _header_has_eq(masked: str, pos: int, i: int) -> bool:
+    """¿Hay un `=` de cuerpo de expresión entre la cabecera y el `{`? A profundidad 0: el de
+    un valor por defecto (`f(a: Int = 1)`) o una anotación (`@A(x=1)`) no cuenta; `==`,
+    `=>`, `<=`… tampoco. Sin esto un `else` de un `if` de fuera se pegaba a la función."""
+    d = 0
+    for k in range(pos, i):
+        ch = masked[k]
+        if ch in "([":
+            d += 1
+        elif ch in ")]":
+            d = max(0, d - 1)
+        elif (ch == "=" and d == 0 and masked[k + 1:k + 2] not in ("=", ">")
+              and masked[k - 1:k] not in ("=", "!", "<")):   # `List<Int>= x` sí cuenta
+            return True
+    return False
+
+
+_EXPR_CHAIN = re.compile(r"\s*(?:(?:else|catch|finally)\b|\??\.\w)")
 
 
 # `fun f() = x` / `int F() => x;`: el `=` abre un cuerpo de expresión. En Rust, Go, Java o C
@@ -556,7 +736,7 @@ _CONT_START = ("{", "->", "=", ":", ".", "where", "throws", "rethrows", "async",
 
 def _decl_continues(masked: str, nl: int) -> bool:
     """¿La declaración sigue tras el salto de línea `nl`? (lenguajes sin `;`)"""
-    before = masked[:nl].rstrip(" \t\r\x01")
+    before = masked[max(0, nl - 200):nl].rstrip(" \t\r\x01")   # no el archivo entero: cuadrático
     if before.endswith(_CONT_END):
         return True
     rest = masked[nl + 1:nl + 200].lstrip(" \t\r\n\x01")
@@ -581,14 +761,40 @@ def _body_open(masked: str, pos: int, expr_eq: bool = False, no_semi: bool = Fal
                 return i
             if ch in ";}":
                 return -i - 1
-            if expr_eq and ch == "=" and masked[i + 1:i + 2] != "=":
+            if expr_eq and ch == "=" and masked[i + 1:i + 2] not in ("=", ">"):
+                # `def a() = {` (Scala) / `fun a() =\n{`: el bloque es el cuerpo, no una
+                # expresión de una línea (su cuerpo y sus llamadas acababan en la clase)
+                j = i + 1
+                while j < n and masked[j] in " \t\r\n":
+                    j += 1
+                if j < n and masked[j] == "{":
+                    return j
                 nl = masked.find("\n", i)
-                semi = masked.find(";", i)
+                semi = masked.find(";", i, n)   # acotado como el resto (Scala apenas usa `;`)
                 # `= a +\n    b`: la expresión sigue mientras la línea acabe en operador
                 while nl >= 0 and (semi < 0 or nl < semi) and nl < n and _decl_continues(masked, nl):
                     nl = masked.find("\n", nl + 1)
                 ends = [x for x in (nl, semi) if x >= 0]
-                return -(min(ends) if ends else len(masked)) - 1
+                # como mucho 2000 caracteres: en una línea generada con miles de `def f = x()`
+                # cada uno recorría el resto de la línea (cuadrático)
+                end = min(min(ends) if ends else len(masked), i + 2000)
+                # `fun a() = run {` / `= Foo.bar(x) {`: la línea acaba abriendo una lambda
+                # que es el cuerpo; hasta su `}`
+                # `= if (a) { b() }\n else {…}`, `= xs.map { it } + y()`: el primer bloque a
+                # profundidad 0 de la expresión; `_brace_end` sigue la cadena y su línea
+                d = 0
+                for k in range(i + 1, end):
+                    ch2 = masked[k]
+                    if ch2 in "([":
+                        d += 1
+                    elif ch2 in ")]":
+                        d = max(0, d - 1)
+                    elif ch2 == "{" and d == 0:
+                        return k
+                tail = masked[i:end].rstrip()   # `= F(x.map(v) {`: la lambda abierta al final
+                if tail.endswith("{") and end == nl:
+                    return i + len(tail) - 1
+                return -end - 1
             if no_semi and ch == "\n" and not _decl_continues(masked, i):
                 return -i - 1   # `func c(…) -> Int` de un protocol: sin cuerpo, acaba aquí
         i += 1
