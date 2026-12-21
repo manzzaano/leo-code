@@ -150,3 +150,20 @@ def test_unclosed_block_comments_are_linear():
     t = time.time()
     extract_generic(src, "a.go", "go")
     assert time.time() - t < 2
+
+
+def test_raw_verbatim_heredoc_and_hash_comments():
+    cs = ('public class A {\n    public void Alpha() {\n        var p = @"C:\\temp\\"; callz();\n'
+          '        var q = @"say ""}"" ";\n    }\n    public void Beta() { other(); }\n}\n')
+    by = _by(extract_generic(cs, "a.cs", "csharp"))
+    assert (by["Alpha"][0].end_line, by["Alpha"][0].calls) == (5, ["callz"])
+    cpp = 'int alpha() {\n    auto s = R"x(}{ func")x";\n    callz();\n}\nint beta() { other(); }\n'
+    by = _by(extract_generic(cpp, "a.cpp", "cpp"))
+    assert (by["alpha"][0].end_line, by["alpha"][0].calls) == (4, ["callz"])
+    php = ("<?php\nfunction alpha() {\n    # }\n    $h = <<<EOT\n{ function fake() {\nEOT;\n"
+           "    callz();\n}\nfunction beta() { other(); }\n")
+    by = _by(extract_generic(php, "a.php", "php"))
+    assert "fake" not in by and (by["alpha"][0].end_line, by["alpha"][0].calls) == (8, ["callz"])
+    rs = 'fn alpha() {\n    let b = br#"}"#; let r = r"\\"; callz();\n}\nfn beta() { other() }\n'
+    by = _by(extract_generic(rs, "a.rs", "rust"))
+    assert (by["alpha"][0].end_line, by["alpha"][0].calls) == (3, ["callz"])

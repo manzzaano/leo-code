@@ -207,8 +207,16 @@ def _mask(content: str, language: str) -> str:
     parts = [r"/\*[\s\S]*?(?:\*/|\Z)"]
     if language in ("java", "kotlin", "scala", "swift", "dart"):
         parts.append(r'"""[\s\S]*?(?:"""|\Z)')
+    # grupos con nombre: en el patrón unido, un `\1` apuntaría al grupo de otra alternativa
     if language == "rust":
-        parts.append(r'\br(#*)"[\s\S]*?"\1')
+        parts.append(r'\bb?r(?P<rh>#*)"[\s\S]*?"(?P=rh)')          # r#"…"#, br"…"
+    if language == "csharp":
+        parts.append(r'\$?@\$?"(?:[^"]|"")*"')                     # @"C:\dir\" con "" dentro
+    if language in ("c", "cpp", "objectivec"):
+        parts.append(r'\b(?:u8|[uUL])?R"(?P<rd>[^(\s"]*)\([\s\S]*?\)(?P=rd)"')   # R"(…)"
+    if language == "php":
+        parts.append(r"<<<[ \t]*['\"]?(?P<hd>\w+)['\"]?\n[\s\S]*?\n[ \t]*(?P=hd)\b")  # heredoc
+        parts.append(r"#(?!\[)[^\n]*")                               # comentario # (no #[Attr])
     parts.append(r'"(?:\\.|[^"\\\n])*"')
     if language in ("go", "javascript", "typescript", "dart"):
         parts.append(r"`[^`]*`")
