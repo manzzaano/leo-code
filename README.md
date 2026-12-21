@@ -59,6 +59,16 @@ One command, however leo-mcp was installed (uv tool, pipx, pip, a venv without p
 - **Nothing else to do.** The client config and the hooks point to the same command and the same Python, so they keep working. Old indexes are cleaned up by themselves: other formats right away, unused ones after 60 days, those of folders that no longer exist on the next sweep.
 - **On Windows, don't use `uv tool install --force` or `uv tool upgrade` with sessions open.** They rebuild the whole environment while its `python.exe` is in use, fail halfway and leave leo-mcp broken until you reinstall. `leo-mcp update` avoids that. With pip or pipx, Windows can't replace a `leo-mcp.exe` that is running. `leo-mcp update` checks first and, if it's in use, changes nothing and tells you to close those sessions and run it again. With a pip install the command is `python -m leo_code.cli update`, using the Python leo-mcp is installed in; the agent gets the exact line.
 
+## Uninstalling
+
+```bash
+leo-mcp init --remove --user   # if you used init --user
+leo-mcp init --remove          # in each repo where you ran init
+uv tool uninstall leo-mcp      # or: pip uninstall leo-mcp
+```
+
+Remove the configuration first: once the package is gone, the hooks left in `settings.json` would fail on every edit. `--remove` only takes out leo-mcp's own hooks and MCP entry and leaves everything else in those files as it was. The index cache (path shown by `leo-mcp doctor`) can then be deleted by hand.
+
 ## What your agent gets
 
 Two tools, plus server instructions that tell the agent when to use them.
@@ -97,6 +107,7 @@ leo-mcp doctor       # check the install, print the config snippet
 leo-mcp init         # add leo-mcp to this project's .mcp.json + the pre-edit guard hook
 leo-mcp init --no-hook   # ...without the hook
 leo-mcp init --user      # Claude Code for all your repos: user-scope server + both hooks, nothing in the repo
+leo-mcp init --remove    # undo init in this repo (add --user for the user-wide setup)
 ```
 
 ```

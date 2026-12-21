@@ -147,6 +147,8 @@ def block_end(index: tuple[dict[int, int], set[int]], mlines: list[str], start: 
 
 
 _DOLLAR = re.compile(r"\$(\w*)\$")
+_SQL_TOK = re.compile(r"(?i)\b(?:BEGIN|CASE|END|CREATE)\b|;")
+_SQL_SCAN = 200_000   # caracteres: una sentencia sin cerrar no recorre el resto del archivo
 _SQL_BEGIN = re.compile(r"(?i)\b(?:BEGIN|CASE)\b(?!\s+(?:TRANSACTION|WORK)\b)")
 _SQL_END = re.compile(r"(?i)\bEND\b(?!\s+(?:IF|LOOP|WHILE|REPEAT|FOR)\b)")
 
@@ -157,16 +159,21 @@ def sql_end(masked: str, pos: int, newlines: list[int], start: int) -> int:
     def line_of(off: int) -> int:
         return bisect_right(newlines, off - 1) + 1
 
-    semi = masked.find(";", pos)
-    dollar = _DOLLAR.search(masked, pos)
+    limit = min(len(masked), pos + _SQL_SCAN)
+    semi = masked.find(";", pos, limit)
+    dollar = _DOLLAR.search(masked, pos, limit)
     if dollar and (semi < 0 or dollar.start() < semi):
-        close = masked.find(dollar.group(0), dollar.end())
+        close = masked.find(dollar.group(0), dollar.end(), limit)
         return line_of(close) if close >= 0 else start
     depth = 0
     seen = False
-    for m in re.finditer(r"(?i)\b(?:BEGIN|CASE|END)\b|;", masked[pos:]):
+    for m in _SQL_TOK.finditer(masked, pos, limit):
         tok = m.group().upper()
-        off = pos + m.start()
+        off = m.start()
+        if tok == "CREATE":
+            if off > pos:   # la sentencia siguiente: esta no cerró (no recorrer el resto)
+                return max(start, line_of(off) - 1)
+            continue
         if tok == ";":
             if depth == 0:
                 return line_of(off)

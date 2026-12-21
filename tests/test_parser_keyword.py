@@ -159,3 +159,11 @@ def test_unclosed_blocks_are_linear():
 def test_ruby_build_files_are_ruby():
     for name in ("Gemfile", "Rakefile", "x.rake", "x.gemspec", "config.ru"):
         assert detect_language(name) == "ruby"
+
+
+def test_sql_many_statements_is_linear():
+    for chunk in ("CREATE PROCEDURE p() BEGIN\n", "CREATE FUNCTION f() AS $$\n",
+                  "CREATE PROCEDURE p() BEGIN\n  CALL x();\nEND;\n"):
+        t = time.time()
+        extract_generic(chunk * 5000, "a.sql", "sql")
+        assert time.time() - t < 2, chunk

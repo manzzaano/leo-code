@@ -178,8 +178,8 @@ def extract_generic(content: str, file_path: str, language: str) -> list[Capsule
     # función y una `{` en un string descuadraba el cuerpo.
     masked = _mask(content, language) if language in _MASKED_LANGS else None
     pairs = _brace_pairs(masked) if masked is not None and language in _BRACE_LANGS else None
-    mlines = masked.split("\n") if masked is not None and language in _KW_LANGS else None
-    if mlines is not None:
+    mlines = masked.split("\n") if masked is not None and language in _KW_LANGS | {"sql"} else None
+    if mlines is not None and language != "sql":
         from leo_code.core.parser_keyword import block_ends
         kw_index = block_ends(mlines, language)   # una pasada por archivo
     else:
@@ -297,7 +297,7 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
 
     sig = _build_signature(language, ptype, name, params)
 
-    if mlines is not None and ptype not in _IMPORT_TYPES:
+    if mlines is not None and language != "sql" and ptype not in _IMPORT_TYPES:
         from leo_code.core.parser_keyword import block_end
         end_lineno = block_end(kw_index, mlines, lineno, language)
         # sin la propia definición (antes contaba como llamada a sí misma)
@@ -308,7 +308,8 @@ def _build_capsule(match: re.Match, ptype: str, language: str,
     elif language == "sql" and masked is not None and ptype not in _IMPORT_TYPES:
         from leo_code.core.parser_keyword import sql_end
         end_lineno = sql_end(masked, match.start(), newlines or [], lineno)
-        calls = _find_calls_in_block("\n".join(masked.split("\n")[lineno - 1:end_lineno]), language)
+        # líneas partidas una vez por archivo (antes masked.split en cada sentencia: cuadrático)
+        calls = _find_calls_in_block("\n".join((mlines or [])[lineno - 1:end_lineno]), language)
     elif masked is not None and ptype not in _IMPORT_TYPES:
         # `type X struct {`: el patrón ya se comió la `{` que abre el cuerpo
         text = match.group(0)

@@ -203,7 +203,9 @@ def cmd_doctor(args) -> int:
     # El watcher decide si cada llamada re-escanea el repo: sin él, en un árbol grande
     # se pagan segundos por llamada. Diagnosticarlo aquí y no en un cuelgue raro.
     repo = os.path.abspath(args.repo)
-    if not engine._WATCH:
+    if not os.path.isdir(repo):
+        pass   # se informa abajo en la fila "repo"; vigilar una ruta que no existe volcaba un traceback
+    elif not engine._WATCH:
         row("watch", None, "off (LEO_WATCH=0) - every call rescans the tree")
     elif engine._get_indexer().watch(repo):
         row("watch", True, "filesystem events - a call with no changes does no rescan")
@@ -251,7 +253,7 @@ def cmd_doctor(args) -> int:
     if util.find_spec("sentence_transformers") and not engine.SEMANTIC:
         row("note", None, "semantic packages installed but off (set LEO_SEMANTIC=1 to use them)")
 
-    launch = " ".join(_launch())
+    launch = " ".join(f'"{a}"' if " " in a else a for a in _launch())   # C:\Users\Mi Usuario
     print("\nAdd leo-mcp to your agent:")
     print(f"  Claude Code   claude mcp add leo-mcp -- {launch}")
     print("  Claude Code, all repos (writes nothing in them)   leo-mcp init --user")
@@ -449,7 +451,91 @@ def _init_user(args) -> int:
     return code
 
 
+def _remove_hooks(target: Path) -> int:
+    """Quita de un settings.json los hooks de leo (`-m leo_code.`), sin tocar los ajenos.
+    Devuelve cuántos quitó, o -1 si el archivo no se entiende (y no se toca)."""
+    data, err = _read_config(target)
+    if err:
+        print(f"{target}: {err}; not touching it. Remove the leo_code hooks by hand.", file=sys.stderr)
+        return -1
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return 0
+    removed = 0
+    for event in list(hooks):
+        entries = hooks[event]
+        if not isinstance(entries, list):
+            continue
+        kept_groups = []
+        for group in entries:
+            inner = group.get("hooks") if isinstance(group, dict) else None
+            if not isinstance(inner, list):
+                kept_groups.append(group)
+                continue
+            kept = [h for h in inner if not (isinstance(h, dict) and "-m leo_code." in str(h.get("command", "")))]
+            removed += len(inner) - len(kept)
+            if kept:
+                group["hooks"] = kept
+                kept_groups.append(group)
+        if kept_groups:
+            hooks[event] = kept_groups
+        else:
+            del hooks[event]
+    if removed:
+        if not hooks:
+            del data["hooks"]
+        _write_json(target, data)
+        print(f"Removed {removed} leo-mcp hook(s) from {target}")
+    return removed
+
+
+def _remove(args) -> int:
+    """`init --remove`: deshace `init` (antes de desinstalar el paquete: si no, los hooks
+    quedan y fallan en cada edición con ModuleNotFoundError)."""
+    code = 0
+    if getattr(args, "user", False):
+        if _remove_hooks(_user_settings()) < 0:
+            code = 1
+        claude = shutil.which("claude")
+        out = None
+        if claude:
+            try:
+                out = subprocess.run([claude, "mcp", "remove", "--scope", "user", "leo-mcp"],
+                                     capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired):
+                out = None
+        if out is not None and out.returncode == 0:
+            print("Removed leo-mcp from Claude Code (user scope).")
+        elif out is not None and "not found" in f"{out.stdout}{out.stderr}".lower():
+            print("leo-mcp was not registered in Claude Code (user scope).")
+        else:
+            print("Unregister the MCP server by running:\n  claude mcp remove --scope user leo-mcp")
+    else:
+        root = Path(args.repo).resolve()
+        if _remove_hooks(root / ".claude" / "settings.json") < 0:
+            code = 1
+        target, key = {"claude": (root / ".mcp.json", "mcpServers"),
+                       "cursor": (root / ".cursor" / "mcp.json", "mcpServers"),
+                       "opencode": (root / "opencode.json", "mcp")}.get(args.client, (None, None))
+        if target is not None and target.exists():
+            data, err = _read_config(target)
+            if err:
+                print(f"{target}: {err}; not touching it. Remove the leo-mcp entry by hand.", file=sys.stderr)
+                code = 1
+            elif isinstance(data.get(key), dict) and "leo-mcp" in data[key]:
+                del data[key]["leo-mcp"]
+                _write_json(target, data)
+                print(f"Removed leo-mcp from {target}")
+    from leo_code import engine
+    print("\nleo-mcp is no longer configured here. To uninstall the package too:\n"
+          "  uv tool uninstall leo-mcp      (or: pip uninstall leo-mcp)\n"
+          f"The index cache can be deleted: {engine._CACHE_DIR}")
+    return code
+
+
 def cmd_init(args) -> int:
+    if getattr(args, "remove", False):
+        return _remove(args)
     if getattr(args, "user", False):
         return _init_user(args)
     root = Path(args.repo).resolve()
@@ -518,6 +604,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="register for your user in Claude Code (all repos), writing nothing in the repo")
     p.add_argument("--no-hook", action="store_true",
                    help="do not install the hooks (Claude Code only)")
+    p.add_argument("--remove", action="store_true",
+                   help="undo init: remove leo-mcp's hooks and MCP entry (with --user, the user-wide ones)."
+                        " Run it before uninstalling the package")
     p.add_argument("repo", nargs="?", default=".")
     p = sub.add_parser("update", help="update leo-mcp to the latest version, however it was installed")
     p.add_argument("--check", action="store_true", help="only say whether a newer version exists")
