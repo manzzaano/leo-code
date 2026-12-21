@@ -41,3 +41,19 @@ test("which finds tools when Windows names the variable Path, not PATH", () => {
   // {...process.env} on Windows keeps the original casing: usually "Path".
   assert.strictEqual(which("uvx", { Path: dir, PATHEXT: ".EXE" }), exe);
 });
+
+test("venvs of other versions are moved aside, and deleted only a week later", () => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { pruneVenvs } = require("./leo-mcp.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "leo-npm-"));
+  const now = 1_000_000_000_000;
+  const week = 7 * 24 * 3600 * 1000;
+  for (const d of ["venv-0.5.4", "venv-0.5.3", `trash-venv-0.5.1-${now - week - 1}`,
+                   `trash-venv-0.5.2-${now - 1000}`, "other"]) fs.mkdirSync(path.join(dir, d));
+  pruneVenvs(dir, "venv-0.5.4", now);
+  assert.deepStrictEqual(fs.readdirSync(dir).sort(), [
+    "other", `trash-venv-0.5.2-${now - 1000}`, `trash-venv-0.5.3-${now}`, "venv-0.5.4"].sort());
+  fs.rmSync(dir, { recursive: true, force: true });
+});
